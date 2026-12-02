@@ -60,6 +60,9 @@ pub struct ExhaustConfig {
     /// headers -> crisp exotic rasp, `1.0` = Rear near muffler -> deeper dual-bank rumble).
     pub crossover_pos: f32,
     pub tailpipe_length_m: f32,
+    /// Explicit quarter-wave J-pipe Helmholtz drone cancellation frequency (`Hz`).
+    /// `0.0` = factory default stub (`0.85 m`); `55.0..=380.0 Hz` physically retunes stub length `L = c / (4f)`.
+    pub j_pipe_target_hz: f32,
 }
 
 impl ExhaustConfig {
@@ -124,6 +127,7 @@ impl ExhaustConfig {
             primary_length_m: 0.54,
             crossover_pos: 0.38,
             tailpipe_length_m: 1.12,
+            j_pipe_target_hz: 0.0,
         };
         match mode {
             EngineMode::Gp250TwoStroke => {
@@ -619,6 +623,11 @@ impl ExhaustWaveguide {
     }
 
     #[inline]
+    pub fn j_stub_length_m(&self) -> f32 {
+        self.j_stub_length_m
+    }
+
+    #[inline]
     pub fn speed_of_sound_for_heat(exhaust_heat: f32) -> f32 {
         Self::speed_of_sound_for_heat_and_cycle(exhaust_heat, FuelCycle::Petrol)
     }
@@ -920,6 +929,15 @@ impl ExhaustWaveguide {
                     }
                 }
             }
+            HeaderPreset::TriY => {
+                // 4-2-1 / Paired Tri-Y collector: alternating outer/inner runner pairs converge
+                // into intermediate Y-pipes (~12 cm staggered pair phase) for broad mid-band
+                // scavenging and crisp twin-harmonic brassy character across any cylinder count.
+                [
+                    0.068, 0.056, -0.022, -0.012, 0.042, 0.030, -0.032, -0.020, 0.048, 0.036,
+                    -0.016, -0.008,
+                ]
+            }
             HeaderPreset::UnequalLength => {
                 if self.config.engine_mode == EngineMode::ScaniaDc16V8 {
                     // Authentic 16.4L Scania DC16 cast log manifold geometry (160 mm bore pitch!):
@@ -980,16 +998,23 @@ impl ExhaustWaveguide {
                     c_sec * 0.84,
                     u_sec,
                 );
-            } else if self.config.engine_mode == EngineMode::Inline4S2000 {
-                // Real Honda S2000 4-2-1 Tri-Y tubular header: outer pair (1-4) ~11 cm longer than inner (2-3)
+            } else if self.config.header_preset == HeaderPreset::TriY
+                || self.config.engine_mode == EngineMode::Inline4S2000
+            {
+                // 4-2-1 Tri-Y paired tubular header: outer pair ~11–13 cm longer than inner pair
+                let spread = if self.config.header_preset == HeaderPreset::TriY {
+                    0.068 * pkg
+                } else {
+                    0.055 * pkg
+                };
                 self.secondaries[0].set_target_convective_length(
-                    sec_base + 0.055 * pkg,
+                    sec_base + spread,
                     self.sample_rate,
                     c_sec,
                     u_sec,
                 );
                 self.secondaries[1].set_target_convective_length(
-                    (sec_base - 0.055 * pkg).max(0.14 * pkg),
+                    (sec_base - spread).max(0.14 * pkg),
                     self.sample_rate,
                     c_sec,
                     u_sec,
@@ -1036,7 +1061,14 @@ impl ExhaustWaveguide {
             let span = 1.14 * pkg;
             let sec_base = (span * sec_frac).max(0.16 * pkg);
             let mid_base = (span - sec_base).max(0.16 * pkg);
-            let (s0, s1) = if self.config.crossover == CrossoverType::XPipe
+            let (s0, s1) = if self.config.header_preset == HeaderPreset::TriY {
+                // Dual-bank Tri-Y (8-4-2-1 / 6-3-2-1): intermediate Y-pairs stagger secondary phase
+                let spread = (0.062 + 0.038 * x_pos) * pkg;
+                (
+                    sec_base + spread * 0.5,
+                    (sec_base - spread * 0.5).max(0.14 * pkg),
+                )
+            } else if self.config.crossover == CrossoverType::XPipe
                 && self.config.header_preset == HeaderPreset::EqualLength
             {
                 // Forward X-pipe converges tightly right behind headers; rearward X-pipe accumulates
@@ -1064,6 +1096,13 @@ impl ExhaustWaveguide {
                 u_mid,
             );
         }
+        // Physical quarter-wave J-pipe stub tuning: L = c / (4 * f_target)
+        self.j_stub_length_m = if self.config.j_pipe_target_hz > 10.0 {
+            let f_t = self.config.j_pipe_target_hz.clamp(55.0, 380.0);
+            (c_mid / (4.0 * f_t)).clamp(0.24, 2.20)
+        } else {
+            0.85
+        };
         for j in &mut self.j_stubs {
             j.set_target_convective_length(self.j_stub_length_m, self.sample_rate, c_mid, 0.0);
         }

@@ -28,6 +28,7 @@ use crate::presets::{
     analyze_reference_wav, default_presets_dir, default_recordings_dir, list_presets,
     list_recordings, ReferenceWavAnalysis, SavedPresetEntry, WavRecorder,
 };
+use crate::sim_bridge::{SimBridgeReceiver, SimBridgeSnapshot, DEFAULT_SIM_BRIDGE_PORT};
 use crate::waveguide::{CrossoverType, ExhaustMaterial, HeaderPreset, MicPosition, MufflerType};
 
 use theme::*;
@@ -53,6 +54,9 @@ pub(super) struct HardwareSnapshot {
     pub(super) primary_length_m: f32,
     pub(super) crossover_pos: f32,
     pub(super) tailpipe_length_m: f32,
+    pub(super) j_pipe_target_hz: f32,
+    pub(super) cam_duration_offset_deg: f32,
+    pub(super) cam_lsa_offset_deg: f32,
     pub(super) cyl_faults: [CylinderFault; MAX_CYLINDERS],
 }
 
@@ -76,6 +80,9 @@ impl HardwareSnapshot {
             primary_length_m: p.primary_length_m,
             crossover_pos: p.crossover_pos,
             tailpipe_length_m: p.tailpipe_length_m,
+            j_pipe_target_hz: p.j_pipe_target_hz,
+            cam_duration_offset_deg: p.cam_duration_offset_deg,
+            cam_lsa_offset_deg: p.cam_lsa_offset_deg,
             cyl_faults: p.cyl_faults,
         }
     }
@@ -98,6 +105,9 @@ impl HardwareSnapshot {
         p.primary_length_m = self.primary_length_m;
         p.crossover_pos = self.crossover_pos;
         p.tailpipe_length_m = self.tailpipe_length_m;
+        p.j_pipe_target_hz = self.j_pipe_target_hz;
+        p.cam_duration_offset_deg = self.cam_duration_offset_deg;
+        p.cam_lsa_offset_deg = self.cam_lsa_offset_deg;
         p.cyl_faults = self.cyl_faults;
     }
 
@@ -109,7 +119,8 @@ impl HardwareSnapshot {
             MufflerType::Valved => "Valved",
         };
         let hdr = match self.header_preset {
-            HeaderPreset::EqualLength => "EL",
+            HeaderPreset::EqualLength => "4-1 EL",
+            HeaderPreset::TriY => "Tri-Y",
             HeaderPreset::UnequalLength => "UEL",
         };
         let cat = if self.cat_enabled { "Cat" } else { "Decat" };
@@ -201,6 +212,14 @@ pub struct ExhaustApp {
 
     /// Acoustic Tuning Advisor target RPM (for computing ideal intake runner, primary & crossover lengths).
     tuning_target_rpm: f32,
+
+    /// External UDP Sim Telemetry Bridge (BeamNG.drive OutGauge / generic UDP).
+    sim_bridge: Option<SimBridgeReceiver>,
+    sim_bridge_port: u16,
+    sim_bridge_snapshot: SimBridgeSnapshot,
+    sim_bridge_status: Option<String>,
+    sim_bridge_scale_rpm: bool,
+    sim_bridge_source_redline: f32,
 }
 
 impl ExhaustApp {
@@ -277,6 +296,55 @@ impl ExhaustApp {
             ref_wav_level_match: true,
             recordings_list,
             tuning_target_rpm: (EngineMode::EvenFire60.spec().redline_rpm * 0.72).round(),
+            sim_bridge: None,
+            sim_bridge_port: DEFAULT_SIM_BRIDGE_PORT,
+            sim_bridge_snapshot: SimBridgeSnapshot::default(),
+            sim_bridge_status: None,
+            sim_bridge_scale_rpm: false,
+            sim_bridge_source_redline: 7000.0,
+        }
+    }
+
+    pub(super) fn start_sim_bridge(&mut self) {
+        if let Some(mut existing) = self.sim_bridge.take() {
+            existing.stop();
+        }
+        match SimBridgeReceiver::start(self.sim_bridge_port) {
+            Ok(rx) => {
+                self.sim_bridge = Some(rx);
+                self.sim_bridge_snapshot = SimBridgeSnapshot::default();
+                self.sim_bridge_status = Some(format!(
+                    "Listening on UDP :{} (BeamNG OutGauge / JSON)",
+                    self.sim_bridge_port
+                ));
+                self.params.load_mode = crate::engine::LoadMode::SimBridge;
+                self.params.ignition_on = true;
+                if !self.audio.is_running() {
+                    if let Err(e) = self.audio.start(self.params) {
+                        self.sim_bridge_status = Some(format!(
+                            "UDP :{} active (audio start failed: {e})",
+                            self.sim_bridge_port
+                        ));
+                    } else {
+                        self.last_sent_params = Some(self.params);
+                    }
+                }
+            }
+            Err(e) => {
+                self.sim_bridge_status = Some(e);
+            }
+        }
+    }
+
+    pub(super) fn stop_sim_bridge(&mut self) {
+        if let Some(mut rx) = self.sim_bridge.take() {
+            rx.stop();
+        }
+        self.sim_bridge_snapshot = SimBridgeSnapshot::default();
+        self.sim_bridge_status = Some("Sim bridge stopped".to_string());
+        if self.params.load_mode == crate::engine::LoadMode::SimBridge {
+            self.params.load_mode = crate::engine::LoadMode::Neutral;
+            self.params.throttle_pedal = 0.0;
         }
     }
 
@@ -496,6 +564,27 @@ impl ExhaustApp {
                 self.dyno_retrigger_pending = false;
             }
         }
+        // Poll optional external UDP Sim Telemetry Bridge (BeamNG OutGauge / JSON) on UI thread
+        if let Some(bridge) = &self.sim_bridge {
+            let snap = bridge.snapshot();
+            self.sim_bridge_snapshot = snap;
+            if snap.connected && self.params.load_mode == crate::engine::LoadMode::SimBridge {
+                let spec = self.params.active_spec();
+                let mapped_rpm = if self.sim_bridge_scale_rpm {
+                    let src_rl = self.sim_bridge_source_redline.max(2500.0);
+                    (snap.latest.rpm * (spec.redline_rpm / src_rl))
+                        .clamp(0.0, spec.redline_rpm + 250.0)
+                } else {
+                    snap.latest.rpm.clamp(0.0, spec.redline_rpm + 250.0)
+                };
+                self.params.sim_rpm = mapped_rpm;
+                self.params.throttle_pedal = snap.latest.throttle;
+                self.params.sim_gear = snap.latest.gear;
+                self.params.sim_speed_kmh = snap.latest.speed_kmh;
+                self.params.ignition_on = true;
+            }
+        }
+
         if let Some(ind) = self.audio.poll_indicator() {
             self.indicator = ind;
         }
@@ -581,6 +670,13 @@ impl ExhaustApp {
                     || (prev.primary_length_m - self.params.primary_length_m).abs() > 1e-4
                     || (prev.crossover_pos - self.params.crossover_pos).abs() > 1e-4
                     || (prev.tailpipe_length_m - self.params.tailpipe_length_m).abs() > 1e-4
+                    || (prev.j_pipe_target_hz - self.params.j_pipe_target_hz).abs() > 0.05
+                    || (prev.cam_duration_offset_deg - self.params.cam_duration_offset_deg).abs()
+                        > 0.05
+                    || (prev.cam_lsa_offset_deg - self.params.cam_lsa_offset_deg).abs() > 0.05
+                    || (prev.sim_rpm - self.params.sim_rpm).abs() > 0.25
+                    || prev.sim_gear != self.params.sim_gear
+                    || (prev.sim_speed_kmh - self.params.sim_speed_kmh).abs() > 0.1
                     || (prev.master_gain - self.params.master_gain).abs() > 1e-4
             }
         };
@@ -633,7 +729,7 @@ impl eframe::App for ExhaustApp {
 
         self.send_params_if_changed();
 
-        if self.audio.is_running() {
+        if self.audio.is_running() || self.sim_bridge.is_some() {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
     }

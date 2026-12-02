@@ -25,7 +25,12 @@ const DELAY_MASK: usize = MAX_DELAY_SAMPLES - 1;
 /// Exhaust header runner geometry preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderPreset {
+    /// 4-1 / N-into-1 Equal-Length tubular collector (clean top-end scavenging & harmonic scream).
     EqualLength,
+    /// 4-2-1 / Paired Tri-Y collector (staggered paired primaries + intermediate Y-secondaries
+    /// for broader mid-range scavenging torque and crisp twin-harmonic bark).
+    TriY,
+    /// Unequal-Length (UEL) asymmetric bank crossover (iconic sub-harmonic boxer/V8 rumble).
     UnequalLength,
 }
 

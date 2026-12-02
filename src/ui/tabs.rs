@@ -369,17 +369,31 @@ impl ExhaustApp {
             ACCENT_CYAN,
             |_| {},
             |ui| {
-                sublabel(ui, "Header Preset");
+                sublabel(ui, "Header Collector Topology");
                 ui.horizontal(|ui| {
                     ui.selectable_value(
                         &mut self.params.header_preset,
                         HeaderPreset::EqualLength,
-                        "Equal-Length (EL)",
+                        "4-1 EL",
+                    )
+                    .on_hover_text(
+                        "Equal-Length N-into-1 tubular header — peak high-RPM scavenging & clean harmonic scream",
+                    );
+                    ui.selectable_value(
+                        &mut self.params.header_preset,
+                        HeaderPreset::TriY,
+                        "4-2-1 Tri-Y",
+                    )
+                    .on_hover_text(
+                        "Paired Tri-Y collector — staggered outer/inner pairs broaden mid-range torque & twin-harmonic bark",
                     );
                     ui.selectable_value(
                         &mut self.params.header_preset,
                         HeaderPreset::UnequalLength,
-                        "Unequal-Length (UEL)",
+                        "UEL",
+                    )
+                    .on_hover_text(
+                        "Unequal-Length asymmetric crossover — deep off-beat boxer / V8 sub-harmonic rumble",
                     );
                 });
 
@@ -545,10 +559,72 @@ impl ExhaustApp {
                     "Catalytic Converter (Honeycomb)",
                 );
                 let fj = self.telemetry.j_pipe_cancel_hz;
+                let j_len = self.telemetry.j_stub_length_m;
                 ui.checkbox(
                     &mut self.params.resonator_enabled,
-                    format!("Quarter-Wave J-Pipe (~{fj:.0} Hz)"),
+                    format!("Quarter-Wave J-Pipe (~{fj:.0} Hz · {j_len:.2} m)"),
+                )
+                .on_hover_text(
+                    "Closed-end λ/4 Helmholtz side-branch that cancels cabin drone at f = c/(4L). Tip: click any 55–380 Hz drone peak on the live FFT!",
                 );
+                if self.params.resonator_enabled {
+                    ui.indent("j_pipe_tuner_indent", |ui| {
+                        let mut hz_val = if self.params.j_pipe_target_hz > 10.0 {
+                            self.params.j_pipe_target_hz
+                        } else {
+                            fj.clamp(55.0, 380.0)
+                        };
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut hz_val, 55.0..=380.0)
+                                    .fixed_decimals(0)
+                                    .suffix(" Hz")
+                                    .text("Notch"),
+                            )
+                            .changed()
+                        {
+                            self.params.j_pipe_target_hz = hz_val;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("🎯 Tune to Peak")
+                                .on_hover_text(
+                                    "Locks J-Pipe stub length to cancel the strongest live FFT peak in the 55–380 Hz drone band",
+                                )
+                                .clicked()
+                            {
+                                let sr = self.telemetry.output_sample_rate.max(8_000) as f32;
+                                let bin_hz = sr / (FFT_SIZE as f32);
+                                let mut best_db = -120.0f32;
+                                let mut best_f = 0.0f32;
+                                for (k, &db) in self
+                                    .spectrum_db
+                                    .iter()
+                                    .enumerate()
+                                    .take(FFT_SIZE / 2)
+                                    .skip(1)
+                                {
+                                    let f = k as f32 * bin_hz;
+                                    if (55.0..=380.0).contains(&f) && db > best_db {
+                                        best_db = db;
+                                        best_f = f;
+                                    }
+                                }
+                                if best_f >= 55.0 {
+                                    self.params.j_pipe_target_hz = best_f.clamp(55.0, 380.0);
+                                }
+                            }
+                            if self.params.j_pipe_target_hz > 10.0
+                                && ui
+                                    .small_button("Reset 0.85 m")
+                                    .on_hover_text("Return to factory default 0.85 m J-stub")
+                                    .clicked()
+                            {
+                                self.params.j_pipe_target_hz = 0.0;
+                            }
+                        });
+                    });
+                }
                 ui.checkbox(
                     &mut self.params.intake_plenum_enabled,
                     "Intake Plenum Bark (Helmholtz)",
@@ -569,6 +645,86 @@ impl ExhaustApp {
         );
 
         ui.add_space(6.0);
+
+        // 2b. Camshaft Timing & Overlap Card (poppet-valve engines)
+        if spec.fuel_cycle.has_poppet_valves() {
+            let cam_modified = self.params.cam_duration_offset_deg.abs() > 0.1
+                || self.params.cam_lsa_offset_deg.abs() > 0.1;
+            let hd = 0.5 * (self.params.cam_duration_offset_deg as f64);
+            let lsa_off = self.params.cam_lsa_offset_deg as f64;
+            let eff_evo = (spec.evo_deg - hd - lsa_off).clamp(70.0, 175.0);
+            let eff_evc = (spec.evc_deg + hd - lsa_off).clamp(350.0, 445.0);
+            let eff_ivo = (spec.ivo_deg - hd + lsa_off).clamp(275.0, 370.0);
+            let eff_ivc = (spec.ivc_deg + hd + lsa_off).clamp(545.0, 665.0);
+            let in_dur = (eff_ivc - eff_ivo).max(160.0);
+            let ex_dur = (eff_evc - eff_evo).max(160.0);
+            let overlap = (eff_evc - eff_ivo).max(0.0);
+            let icl = 0.5 * (eff_ivo + eff_ivc) - 360.0;
+            let ecl = 360.0 - 0.5 * (eff_evo + eff_evc);
+            let lsa_deg = 0.5 * (icl + ecl);
+
+            section_card(
+                ui,
+                "CAMSHAFT TIMING & OVERLAP",
+                ACCENT_GREEN,
+                |ui| {
+                    if cam_modified {
+                        status_pill(
+                            ui,
+                            &format!("{overlap:.0}° OVLP"),
+                            ACCENT_AMBER,
+                            egui::Color32::from_rgb(56, 36, 16),
+                        );
+                    }
+                },
+                |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (lbl, dur, lsa) in [
+                            ("Stock", 0.0_f32, 0.0_f32),
+                            ("Street", 10.0, -1.5),
+                            ("Stage 2", 20.0, -3.5),
+                            ("Race Chop", 32.0, -6.5),
+                        ] {
+                            let active = (self.params.cam_duration_offset_deg - dur).abs() < 0.6
+                                && (self.params.cam_lsa_offset_deg - lsa).abs() < 0.4;
+                            if ui.selectable_label(active, lbl).clicked() {
+                                self.params.cam_duration_offset_deg = dur;
+                                self.params.cam_lsa_offset_deg = lsa;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    sublabel(ui, "Cam Duration Offset (CA°)");
+                    ui.add(
+                        egui::Slider::new(&mut self.params.cam_duration_offset_deg, -16.0..=36.0)
+                            .fixed_decimals(0)
+                            .suffix("°"),
+                    )
+                    .on_hover_text(
+                        "Longer duration trades low-RPM torque for stronger high-RPM breathing and sharper exhaust blowdown",
+                    );
+                    sublabel(ui, "Lobe Separation Angle (LSA Offset)");
+                    ui.add(
+                        egui::Slider::new(&mut self.params.cam_lsa_offset_deg, -8.0..=8.0)
+                            .fixed_decimals(1)
+                            .suffix("°"),
+                    )
+                    .on_hover_text(
+                        "Tighter (negative) LSA increases valve overlap -> choppy hot-cam idle lope & header scavenging; wider (positive) LSA smooths idle & suits turbos",
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "IN {in_dur:.0}° · EX {ex_dur:.0}° · OVLP {overlap:.0}° · LSA {lsa_deg:.1}°"
+                        ))
+                        .monospace()
+                        .size(9.5)
+                        .color(ACCENT_CYAN),
+                    );
+                },
+            );
+            ui.add_space(6.0);
+        }
 
         // 3. 1D Waveguide Pipe Geometry Card
         let has_merge = self.params.engine_mode != EngineMode::AudiInline5
@@ -1507,6 +1663,155 @@ impl ExhaustApp {
         if clear_ref_wav {
             self.ref_wav = None;
             self.ref_wav_status = None;
+        }
+
+        ui.add_space(6.0);
+
+        // 4b. Live Sim Telemetry Bridge (BeamNG.drive OutGauge & Generic UDP)
+        let bridge_running = self.sim_bridge.is_some();
+        let bridge_connected = bridge_running && self.sim_bridge_snapshot.connected;
+        let bridge_port_hdr = self.sim_bridge_port;
+        let bridge_car_tag = self.sim_bridge_snapshot.latest.car_tag_str();
+        let mut toggle_bridge = false;
+        let mut send_test_pkt = false;
+        section_card(
+            ui,
+            "SIM TELEMETRY BRIDGE (BEAMNG / UDP)",
+            ACCENT_GREEN,
+            |ui| {
+                if bridge_connected {
+                    status_pill(
+                        ui,
+                        &format!("LIVE · {bridge_car_tag}"),
+                        ACCENT_GREEN,
+                        egui::Color32::from_rgb(16, 52, 36),
+                    );
+                } else if bridge_running {
+                    status_pill(
+                        ui,
+                        &format!("UDP :{bridge_port_hdr}"),
+                        ACCENT_AMBER,
+                        egui::Color32::from_rgb(56, 38, 16),
+                    );
+                }
+            },
+            |ui| {
+                sublabel(
+                    ui,
+                    "Drive WaveForm live from BeamNG.drive OutGauge or JSON/Text UDP",
+                );
+                ui.horizontal(|ui| {
+                    let btn_lbl = if bridge_running {
+                        "■ Stop Bridge"
+                    } else {
+                        "▶ Start UDP Listener"
+                    };
+                    if ui.button(btn_lbl).clicked() {
+                        toggle_bridge = true;
+                    }
+                    ui.label(egui::RichText::new("Port").size(10.0).color(TEXT_MUTED));
+                    ui.add_enabled(
+                        !bridge_running,
+                        egui::DragValue::new(&mut self.sim_bridge_port)
+                            .range(1024..=65535)
+                            .speed(1.0),
+                    );
+                    if bridge_running
+                        && ui
+                            .small_button("Test Pkt")
+                            .on_hover_text(
+                                "Send a loopback 92-byte BeamNG OutGauge packet to verify the bridge",
+                            )
+                            .clicked()
+                    {
+                        send_test_pkt = true;
+                    }
+                });
+
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.sim_bridge_scale_rpm, "Scale RPM from sim redline");
+                    if self.sim_bridge_scale_rpm {
+                        ui.add(
+                            egui::DragValue::new(&mut self.sim_bridge_source_redline)
+                                .range(2500.0..=18000.0)
+                                .speed(100.0)
+                                .suffix(" RPM"),
+                        );
+                    }
+                });
+
+                if bridge_running {
+                    let snap = self.sim_bridge_snapshot;
+                    let pkt = snap.latest;
+                    let summary = if snap.connected {
+                        format!(
+                            "{}  |  {:.0} RPM  |  THR {:3.0}%  |  G{}  |  {:.0} km/h  |  {} pkts",
+                            pkt.protocol.label(),
+                            pkt.rpm,
+                            pkt.throttle * 100.0,
+                            pkt.gear_char,
+                            pkt.speed_kmh,
+                            snap.packet_count
+                        )
+                    } else {
+                        format!(
+                            "Listening on 127.0.0.1:{} — waiting for packets ({} rx)",
+                            self.sim_bridge_port, snap.packet_count
+                        )
+                    };
+                    ui.label(egui::RichText::new(summary).monospace().size(9.3).color(
+                        if snap.connected {
+                            ACCENT_GREEN
+                        } else {
+                            TEXT_MUTED
+                        },
+                    ));
+                } else if let Some(msg) = &self.sim_bridge_status {
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .monospace()
+                            .size(9.3)
+                            .color(TEXT_MUTED),
+                    );
+                }
+
+                ui.label(
+                    egui::RichText::new(
+                        "BeamNG: Options → Other → OutGauge Support (IP 127.0.0.1, Port 4444)",
+                    )
+                    .monospace()
+                    .size(8.8)
+                    .color(TEXT_DIM),
+                );
+            },
+        );
+        if toggle_bridge {
+            if bridge_running {
+                self.stop_sim_bridge();
+            } else {
+                self.start_sim_bridge();
+            }
+        }
+        if send_test_pkt {
+            let spec_t = self.params.active_spec();
+            let test_rpm =
+                (spec_t.idle_rpm + 0.52 * (spec_t.redline_rpm - spec_t.idle_rpm)).round();
+            match crate::sim_bridge::send_test_outgauge_packet(
+                self.sim_bridge_port,
+                test_rpm,
+                0.78,
+                3,
+                118.0,
+            ) {
+                Ok(()) => {
+                    self.sim_bridge_status =
+                        Some(format!("Sent OutGauge test packet ({test_rpm:.0} RPM)"));
+                }
+                Err(e) => {
+                    self.sim_bridge_status = Some(e);
+                }
+            }
         }
 
         ui.add_space(6.0);

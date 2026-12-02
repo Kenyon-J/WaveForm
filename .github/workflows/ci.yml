@@ -58,3 +58,19 @@ jobs:
 
       - name: Run test suite
         run: cargo test --release
+
+  macos:
+    name: macOS (build, test)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run test suite
+        run: cargo test --release

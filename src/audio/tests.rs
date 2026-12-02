@@ -1725,3 +1725,57 @@ fn custom_blueprint_resets_stale_hardware_and_flyby_survives_gain_edits() {
         tel.speed_kmh
     );
 }
+
+#[test]
+fn tri_y_cam_jpipe_waveguide_vis_and_sim_bridge_work_end_to_end() {
+    let sr = 48_000u32;
+    let mut p = ControlParams::default();
+    p.apply_engine_preset(EngineMode::CrossPlaneV8);
+    p.header_preset = HeaderPreset::TriY;
+    p.resonator_enabled = true;
+    p.j_pipe_target_hz = 128.0;
+    p.cam_duration_offset_deg = 24.0;
+    p.cam_lsa_offset_deg = -5.0;
+    p.load_mode = LoadMode::SimBridge;
+    p.sim_rpm = 4_800.0;
+    p.throttle_pedal = 0.85;
+    p.sim_gear = 3;
+    p.sim_speed_kmh = 132.0;
+
+    let mut proc = ExhaustDspProcessor::new(sr, p);
+    for _ in 0..(sr / 2) {
+        let (l, r) = proc.next_stereo_sample();
+        assert!(l.is_finite() && r.is_finite());
+    }
+    let tel = proc.telemetry();
+
+    // 1. SimBridge tracks external RPM, gear, and speed smoothly
+    assert!(
+        (tel.actual_rpm - 4_800.0).abs() < 120.0,
+        "SimBridge should track 4800 RPM, got {:.1}",
+        tel.actual_rpm
+    );
+    assert_eq!(tel.gear, 3);
+    assert!((tel.speed_kmh - 132.0).abs() < 0.5);
+
+    // 2. Explicit J-pipe target frequency tunes the physical quarter-wave stub
+    assert!(
+        (tel.j_pipe_cancel_hz - 128.0).abs() < 4.0,
+        "J-pipe cancel frequency should track 128 Hz, got {:.1} Hz (L={:.2} m)",
+        tel.j_pipe_cancel_hz,
+        tel.j_stub_length_m
+    );
+
+    // 3. 0°–720° Gas-Exchange frame captures real live port wave oscillations, valve lift & VE
+    let ind = proc.indicator_frame();
+    let max_in_lift = ind.in_lift.iter().copied().fold(0.0_f32, f32::max);
+    let max_ex_lift = ind.ex_lift.iter().copied().fold(0.0_f32, f32::max);
+    let ex_p_min = ind.p_ex_port_bar.iter().copied().fold(f32::MAX, f32::min);
+    let ex_p_max = ind.p_ex_port_bar.iter().copied().fold(0.0_f32, f32::max);
+    assert!(
+        max_in_lift > 0.5 && max_ex_lift > 0.5 && (ex_p_max - ex_p_min) > 0.05 && ind.trapped_ve_pct > 40.0,
+        "Expected live 720° gas-exchange port waves & valve lifts (in_lift={max_in_lift:.2}, ex_lift={max_ex_lift:.2}, ex_span={:.3}, ve={:.1}%)",
+        ex_p_max - ex_p_min,
+        ind.trapped_ve_pct
+    );
+}

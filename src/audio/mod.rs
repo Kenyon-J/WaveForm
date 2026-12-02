@@ -59,6 +59,15 @@ impl ExhaustDspProcessor {
         engine.set_induction(initial_params.induction);
         engine.set_intake_type(initial_params.intake_type);
         engine.set_intake_runner_length(initial_params.intake_runner_len_m);
+        engine.set_cam_tuning(
+            initial_params.cam_duration_offset_deg,
+            initial_params.cam_lsa_offset_deg,
+        );
+        engine.set_sim_bridge_state(
+            initial_params.sim_rpm as f64,
+            initial_params.sim_gear,
+            initial_params.sim_speed_kmh,
+        );
         engine.set_exhaust_flow_state(Self::exhaust_flow_state(initial_params, 0.0));
         engine.set_analog_throttle(initial_params.throttle_pedal);
         engine.set_jake_brake(initial_params.jake_brake_enabled);
@@ -97,6 +106,7 @@ impl ExhaustDspProcessor {
             primary_length_m: initial_params.primary_length_m,
             crossover_pos: initial_params.crossover_pos,
             tailpipe_length_m: initial_params.tailpipe_length_m,
+            j_pipe_target_hz: initial_params.j_pipe_target_hz,
         };
         waveguide.apply_config(
             cfg,
@@ -159,11 +169,13 @@ impl ExhaustDspProcessor {
         let cat_r = if p.cat_enabled { 0.14 } else { 0.0 };
         let hdr_r = match p.header_preset {
             HeaderPreset::EqualLength => 0.0,
+            HeaderPreset::TriY => 0.015,
             HeaderPreset::UnequalLength => 0.04,
         };
         ExhaustFlowState {
             restriction_coeff: muf_r + cat_r + hdr_r,
             primary_length_m: p.primary_length_m.clamp(0.28, 1.10),
+            is_tri_y: p.header_preset == HeaderPreset::TriY,
         }
     }
 
@@ -192,6 +204,15 @@ impl ExhaustDspProcessor {
         self.engine.set_intake_type(new_params.intake_type);
         self.engine
             .set_intake_runner_length(new_params.intake_runner_len_m);
+        self.engine.set_cam_tuning(
+            new_params.cam_duration_offset_deg,
+            new_params.cam_lsa_offset_deg,
+        );
+        self.engine.set_sim_bridge_state(
+            new_params.sim_rpm as f64,
+            new_params.sim_gear,
+            new_params.sim_speed_kmh,
+        );
         self.engine.set_exhaust_flow_state(Self::exhaust_flow_state(
             new_params,
             self.waveguide.exhaust_valve_open(),
@@ -242,6 +263,7 @@ impl ExhaustDspProcessor {
             primary_length_m: new_params.primary_length_m,
             crossover_pos: new_params.crossover_pos,
             tailpipe_length_m: new_params.tailpipe_length_m,
+            j_pipe_target_hz: new_params.j_pipe_target_hz,
         };
         if cfg != self.last_wg_cfg {
             let c = ExhaustWaveguide::speed_of_sound_for_heat_and_cycle(
@@ -360,6 +382,7 @@ impl ExhaustDspProcessor {
             bulk_flow_mps: self.engine.bulk_flow_mps(),
             peak_level: self.peak_env,
             j_pipe_cancel_hz: self.waveguide.j_pipe_cancel_hz(heat),
+            j_stub_length_m: self.waveguide.j_stub_length_m(),
             output_sample_rate: self.output_sample_rate,
             physics_sample_rate: self.physics_sample_rate,
             oversample_factor: self.os_factor,

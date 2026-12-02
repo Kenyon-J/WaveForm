@@ -80,6 +80,16 @@ pub struct ControlParams {
     /// Physical crossover/Y-merge position along underbody (`0.0` Forward ↔ `1.0` Rear).
     pub crossover_pos: f32,
     pub tailpipe_length_m: f32,
+    /// Explicit quarter-wave J-pipe drone cancellation target (`0.0` = auto `0.85 m`, or `55..=380 Hz`).
+    pub j_pipe_target_hz: f32,
+    /// User camshaft duration offset (`-16..=+36°` CA; `0.0` = factory).
+    pub cam_duration_offset_deg: f32,
+    /// User camshaft Lobe Separation Angle offset (`-8..=+8°` CA; negative = tighter LSA / choppy lope).
+    pub cam_lsa_offset_deg: f32,
+    /// Live external telemetry inputs when `load_mode == LoadMode::SimBridge`.
+    pub sim_rpm: f32,
+    pub sim_gear: u8,
+    pub sim_speed_kmh: f32,
     pub master_gain: f32,
 }
 
@@ -115,6 +125,9 @@ impl ControlParams {
             self.primary_length_m = cfg.primary_length_m;
             self.crossover_pos = cfg.crossover_pos;
             self.tailpipe_length_m = cfg.tailpipe_length_m;
+            self.j_pipe_target_hz = 0.0;
+            self.cam_duration_offset_deg = 0.0;
+            self.cam_lsa_offset_deg = 0.0;
         }
         self.cyl_faults = [CylinderFault::Healthy; MAX_CYLINDERS];
         // Outside Dyno Hold, always settle Target RPM cleanly to the new engine's factory idle
@@ -201,6 +214,9 @@ impl ControlParams {
             }
         }
         self.intake_runner_len_m = default_intake_runner_len_m(spec);
+        self.j_pipe_target_hz = 0.0;
+        self.cam_duration_offset_deg = 0.0;
+        self.cam_lsa_offset_deg = 0.0;
         self.cyl_faults = [CylinderFault::Healthy; MAX_CYLINDERS];
         if self.load_mode != LoadMode::DynoHold {
             self.target_rpm = spec.idle_rpm;
@@ -262,6 +278,12 @@ impl Default for ControlParams {
             primary_length_m: cfg.primary_length_m,
             crossover_pos: cfg.crossover_pos,
             tailpipe_length_m: cfg.tailpipe_length_m,
+            j_pipe_target_hz: 0.0,
+            cam_duration_offset_deg: 0.0,
+            cam_lsa_offset_deg: 0.0,
+            sim_rpm: 0.0,
+            sim_gear: 0,
+            sim_speed_kmh: 0.0,
             master_gain: 0.78,
         }
     }
@@ -299,6 +321,7 @@ pub struct AudioTelemetry {
     pub bulk_flow_mps: f32,
     pub peak_level: f32,
     pub j_pipe_cancel_hz: f32,
+    pub j_stub_length_m: f32,
     pub output_sample_rate: u32,
     pub physics_sample_rate: u32,
     pub oversample_factor: usize,
@@ -330,6 +353,7 @@ impl Default for AudioTelemetry {
             bulk_flow_mps: 18.0,
             peak_level: 0.0,
             j_pipe_cancel_hz: 154.0,
+            j_stub_length_m: 0.85,
             output_sample_rate: 48_000,
             physics_sample_rate: 96_000,
             oversample_factor: 2,

@@ -95,6 +95,9 @@ pub enum LoadMode {
     DynoHold,
     /// Automated WOT Chassis Dyno Pull sweep from low RPM to redline, recording Torque & Power!
     DynoPull,
+    /// External UDP Sim Telemetry Bridge (BeamNG.drive OutGauge / generic UDP):
+    /// tracks live external RPM, throttle, gear & road speed in real time.
+    SimBridge,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,22 +406,37 @@ impl CylinderFault {
 /// zero-allocation in-cylinder `P–θ` / `P–V` indicator diagram.
 pub const INDICATOR_BINS: usize = 180;
 
-/// Zero-allocation snapshot of Cylinder 1's live thermodynamic cycle (`P–θ` & `P–V`),
-/// streamed lock-free from the audio thread to the Analyser View.
+/// Zero-allocation snapshot of Cylinder 1's live thermodynamic & gas-exchange cycle
+/// (`P–θ`, `P–V`, and 0°–720° Intake/Exhaust Port Waves & Valve Lift), streamed lock-free
+/// from the audio thread to the Analyser View.
 #[derive(Debug, Clone, Copy)]
 pub struct IndicatorFrame {
     /// Cylinder 1 pressure (bar) indexed by `0..180` (`bin * 4°` across `0°..720°`).
     pub p_bar: [f32; INDICATOR_BINS],
     /// Normalized cylinder volume (`0.0` at TDC clearance → `1.0` at BDC) per angular bin.
     pub v_norm: [f32; INDICATOR_BINS],
+    /// Live 1D intake port boundary pressure (bar) at Cylinder 1's intake valve (`0..180`).
+    pub p_in_port_bar: [f32; INDICATOR_BINS],
+    /// Live 1D exhaust port boundary pressure (bar) at Cylinder 1's exhaust valve (`0..180`).
+    pub p_ex_port_bar: [f32; INDICATOR_BINS],
+    /// Live normalized intake valve lift (`0.0..1.2`) across `0°..720°`.
+    pub in_lift: [f32; INDICATOR_BINS],
+    /// Live normalized exhaust valve lift (`0.0..1.2`, incl. Jake brake) across `0°..720°`.
+    pub ex_lift: [f32; INDICATOR_BINS],
     /// Peak cylinder firing pressure (bar) on the most recent cycle.
     pub peak_p_bar: f32,
     /// Peak pressure rise rate `dP/dt` (bar/ms) on the most recent cycle.
     pub peak_dp_per_ms: f32,
+    /// Steady-state DC exhaust backpressure (bar) upstream of silencer/cat.
+    pub backpressure_bar: f32,
+    /// Trapped Cylinder 1 fresh-air volumetric efficiency estimate (`%`, ~100% = full NA fill).
+    pub trapped_ve_pct: f32,
     /// Current Cylinder 1 cycle angle (`0°..720°`).
     pub crank_deg: f32,
-    /// Active EVO / IVC timing markers (`0°..720°`) for overlay on the `P–θ` plot.
+    /// Active valve timing markers (`0°..720°`) for overlay on `P–θ` and Gas-Exchange plots.
     pub evo_deg: f32,
+    pub evc_deg: f32,
+    pub ivo_deg: f32,
     pub ivc_deg: f32,
     pub is_360_cycle: bool,
 }
@@ -428,10 +446,18 @@ impl Default for IndicatorFrame {
         Self {
             p_bar: [1.0; INDICATOR_BINS],
             v_norm: [0.5; INDICATOR_BINS],
+            p_in_port_bar: [1.0; INDICATOR_BINS],
+            p_ex_port_bar: [1.0; INDICATOR_BINS],
+            in_lift: [0.0; INDICATOR_BINS],
+            ex_lift: [0.0; INDICATOR_BINS],
             peak_p_bar: 1.0,
             peak_dp_per_ms: 0.0,
+            backpressure_bar: 0.0,
+            trapped_ve_pct: 0.0,
             crank_deg: 0.0,
             evo_deg: 132.0,
+            evc_deg: 374.0,
+            ivo_deg: 344.0,
             ivc_deg: 584.0,
             is_360_cycle: false,
         }
@@ -446,6 +472,8 @@ pub struct ExhaustFlowState {
     pub restriction_coeff: f32,
     /// Header primary length (m) governing exhaust-port slug inertance (`0.28..1.10 m`).
     pub primary_length_m: f32,
+    /// True when using a 4-2-1 / paired Tri-Y collector (broadens mid-range scavenging torque).
+    pub is_tri_y: bool,
 }
 
 impl Default for ExhaustFlowState {
@@ -453,6 +481,7 @@ impl Default for ExhaustFlowState {
         Self {
             restriction_coeff: 0.14,
             primary_length_m: 0.62,
+            is_tri_y: false,
         }
     }
 }

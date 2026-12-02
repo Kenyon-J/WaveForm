@@ -291,6 +291,9 @@ pub fn serialize_preset(name: &str, p: &ControlParams) -> String {
          primary_length_m = {:.4}\n\
          crossover_pos = {:.4}\n\
          tailpipe_length_m = {:.4}\n\
+         j_pipe_target_hz = {:.2}\n\
+         cam_duration_offset_deg = {:.2}\n\
+         cam_lsa_offset_deg = {:.2}\n\
          master_gain = {:.4}\n\
          target_rpm = {:.1}\n\
          cyl_faults = {}\n\
@@ -333,6 +336,9 @@ pub fn serialize_preset(name: &str, p: &ControlParams) -> String {
         p.primary_length_m,
         p.crossover_pos,
         p.tailpipe_length_m,
+        p.j_pipe_target_hz,
+        p.cam_duration_offset_deg,
+        p.cam_lsa_offset_deg,
         p.master_gain,
         p.target_rpm,
         faults_str.join(","),
@@ -491,6 +497,21 @@ pub fn deserialize_preset(text: &str) -> Result<(String, ControlParams), String>
             "tailpipe_length_m" => {
                 if let Some(x) = parse_f32(val) {
                     p.tailpipe_length_m = x.clamp(0.40, 2.80);
+                }
+            }
+            "j_pipe_target_hz" => {
+                if let Some(x) = parse_f32(val) {
+                    p.j_pipe_target_hz = if x <= 10.0 { 0.0 } else { x.clamp(55.0, 380.0) };
+                }
+            }
+            "cam_duration_offset_deg" => {
+                if let Some(x) = parse_f32(val) {
+                    p.cam_duration_offset_deg = x.clamp(-16.0, 36.0);
+                }
+            }
+            "cam_lsa_offset_deg" => {
+                if let Some(x) = parse_f32(val) {
+                    p.cam_lsa_offset_deg = x.clamp(-8.0, 8.0);
                 }
             }
             "master_gain" => {
@@ -749,6 +770,7 @@ fn load_mode_to_str(l: LoadMode) -> &'static str {
         LoadMode::SixSpeedPull => "SixSpeedPull",
         LoadMode::DynoHold => "DynoHold",
         LoadMode::DynoPull => "DynoPull",
+        LoadMode::SimBridge => "SimBridge",
     }
 }
 
@@ -758,6 +780,7 @@ fn str_to_load_mode(s: &str) -> Option<LoadMode> {
         "SixSpeedPull" => LoadMode::SixSpeedPull,
         "DynoHold" => LoadMode::DynoHold,
         "DynoPull" => LoadMode::DynoPull,
+        "SimBridge" => LoadMode::SimBridge,
         _ => return None,
     })
 }
@@ -822,6 +845,7 @@ fn str_to_intake(s: &str) -> Option<IntakeType> {
 fn header_to_str(h: HeaderPreset) -> &'static str {
     match h {
         HeaderPreset::EqualLength => "EqualLength",
+        HeaderPreset::TriY => "TriY",
         HeaderPreset::UnequalLength => "UnequalLength",
     }
 }
@@ -829,6 +853,7 @@ fn header_to_str(h: HeaderPreset) -> &'static str {
 fn str_to_header(s: &str) -> Option<HeaderPreset> {
     Some(match s {
         "EqualLength" => HeaderPreset::EqualLength,
+        "TriY" => HeaderPreset::TriY,
         "UnequalLength" => HeaderPreset::UnequalLength,
         _ => return None,
     })
@@ -1393,17 +1418,25 @@ custom.bore_mm = inf
         assert!(p.custom_engine.redline_rpm.is_finite());
         assert!(p.custom_engine.bore_mm.is_finite());
 
-        // Short race geometry (0.12 m runner, 0.30 m primary, 0.44 m 2-stroke stinger, 18.5k F1 V10)
+        // Short race geometry + Tri-Y header + cam tuning + explicit J-pipe notch
         let mut race = ControlParams::default();
         race.apply_custom_blueprint(CustomBlueprint::F1V10);
+        race.header_preset = HeaderPreset::TriY;
         race.intake_runner_len_m = 0.12;
         race.primary_length_m = 0.30;
         race.tailpipe_length_m = 0.44;
+        race.j_pipe_target_hz = 142.0;
+        race.cam_duration_offset_deg = 22.0;
+        race.cam_lsa_offset_deg = -4.5;
         let text = serialize_preset("F1 18.5k", &race);
         let (_, loaded) = deserialize_preset(&text).expect("round-trip race preset");
+        assert_eq!(loaded.header_preset, HeaderPreset::TriY);
         assert!((loaded.intake_runner_len_m - 0.12).abs() < 1e-3);
         assert!((loaded.primary_length_m - 0.30).abs() < 1e-3);
         assert!((loaded.tailpipe_length_m - 0.44).abs() < 1e-3);
+        assert!((loaded.j_pipe_target_hz - 142.0).abs() < 0.1);
+        assert!((loaded.cam_duration_offset_deg - 22.0).abs() < 0.1);
+        assert!((loaded.cam_lsa_offset_deg + 4.5).abs() < 0.1);
         assert!((loaded.custom_engine.redline_rpm - 18_500.0).abs() < 1.0);
     }
 }

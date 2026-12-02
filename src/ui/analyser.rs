@@ -230,9 +230,10 @@ impl ExhaustApp {
         );
     }
 
-    pub(super) fn draw_fft_spectrum(&self, ui: &mut egui::Ui, height: f32) {
+    pub(super) fn draw_fft_spectrum(&mut self, ui: &mut egui::Ui, height: f32) {
         let avail_w = ui.available_width().max(200.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, height), egui::Sense::hover());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(avail_w, height), egui::Sense::click());
         let painter = ui.painter_at(rect);
 
         painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(11, 14, 19));
@@ -689,6 +690,61 @@ impl ExhaustApp {
             );
         }
 
+        // Quarter-Wave J-Pipe cancellation notch marker + Click-to-Tune drone interaction (55–380 Hz)
+        if self.params.resonator_enabled {
+            let fj = self.telemetry.j_pipe_cancel_hz.clamp(f_min, f_max);
+            let xj = freq_to_x(fj);
+            let j_col = egui::Color32::from_rgba_unmultiplied(58, 208, 252, 180);
+            painter.line_segment(
+                [egui::pos2(xj, plot_top), egui::pos2(xj, plot_bottom)],
+                egui::Stroke::new(1.4_f32, j_col),
+            );
+            painter.text(
+                egui::pos2(xj + 3.0, plot_bottom - 3.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("J-NOTCH {fj:.0}Hz"),
+                egui::FontId::monospace(8.8),
+                ACCENT_CYAN,
+            );
+            let fj3 = fj * 3.0;
+            if fj3 <= f_max {
+                let xj3 = freq_to_x(fj3);
+                painter.line_segment(
+                    [egui::pos2(xj3, plot_top), egui::pos2(xj3, plot_bottom)],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        egui::Color32::from_rgba_unmultiplied(58, 208, 252, 70),
+                    ),
+                );
+            }
+        }
+        if let Some(pos) = response.hover_pos() {
+            if rect.contains(pos) && pos.y >= plot_top && pos.y <= plot_bottom {
+                let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                let hover_f = (log_min + t * (log_max - log_min)).exp();
+                if (55.0..=380.0).contains(&hover_f) {
+                    painter.line_segment(
+                        [egui::pos2(pos.x, plot_top), egui::pos2(pos.x, plot_bottom)],
+                        egui::Stroke::new(
+                            1.0_f32,
+                            egui::Color32::from_rgba_unmultiplied(58, 208, 252, 110),
+                        ),
+                    );
+                    painter.text(
+                        egui::pos2(pos.x + 4.0, plot_top + 4.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("Click: J-Pipe @ {hover_f:.0} Hz"),
+                        egui::FontId::monospace(8.8),
+                        ACCENT_CYAN,
+                    );
+                    if response.clicked() {
+                        self.params.resonator_enabled = true;
+                        self.params.j_pipe_target_hz = hover_f.clamp(55.0, 380.0);
+                    }
+                }
+            }
+        }
+
         // Header label with live fundamental firing freq (supports Custom engines & fractional 1.5x/2.5x!)
         let fire_order = if self.params.engine_mode == crate::engine::EngineMode::Custom {
             if spec_fft.fuel_cycle.is_360_cycle() {
@@ -946,6 +1002,14 @@ impl ExhaustApp {
                     );
                     ui.selectable_value(
                         &mut self.spectrum_view,
+                        SpectrumViewMode::GasExchange,
+                        "Gas Exch",
+                    )
+                    .on_hover_text(
+                        "GT-Power–style 0°–720° Gas-Exchange & Port-Wave Analyser: Intake/Exhaust port waves, valve lift, overlap scavenging vs reversion & intake ram-charging",
+                    );
+                    ui.selectable_value(
+                        &mut self.spectrum_view,
                         SpectrumViewMode::Indicator,
                         "P–θ / P–V",
                     );
@@ -1022,6 +1086,13 @@ impl ExhaustApp {
                         self.draw_oscilloscope(ui, scope_h);
                         ui.add_space(spacing);
                         self.draw_campbell_waterfall(ctx, ui, camp_h);
+                    }
+                    SpectrumViewMode::GasExchange => {
+                        let scope_h = ((total_h - spacing) * 0.22).max(88.0);
+                        let ge_h = (total_h - spacing - scope_h).max(230.0);
+                        self.draw_oscilloscope(ui, scope_h);
+                        ui.add_space(spacing);
+                        self.draw_gas_exchange_plot(ui, ge_h);
                     }
                     SpectrumViewMode::Indicator => {
                         let scope_h = ((total_h - spacing) * 0.30).max(100.0);
@@ -1895,6 +1966,420 @@ impl ExhaustApp {
                 format!("GHOST: {}", self.dyno_run_ghost_label),
                 egui::FontId::monospace(9.0),
                 TEXT_DIM,
+            );
+        }
+    }
+
+    /// GT-Power–style 0°–720° Gas-Exchange & Port-Wave Analyser for Cylinder 1:
+    /// - Top pane: Zoomed Intake Port Pressure `P_in(θ)`, Exhaust Port Pressure `P_ex(θ)`,
+    ///   and Cylinder Pressure `P_cyl(θ)` (`bar`) with Overlap Scavenging (cyan) vs
+    ///   Exhaust Reversion (red) and Late-Intake Ram-Charging (green) vs Blowback (amber) fills.
+    /// - Bottom pane: Shared-axis Intake & Exhaust Valve Lift (`EVO–EVC`, `IVO–IVC`) and overlap band.
+    pub(super) fn draw_gas_exchange_plot(&self, ui: &mut egui::Ui, height: f32) {
+        let avail_w = ui.available_width().max(260.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, height), egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+
+        painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(10, 13, 20));
+        painter.rect_stroke(rect, 6.0, egui::Stroke::new(1.0_f32, BORDER_SUBTLE));
+
+        let ind = &self.indicator;
+        let deg_scale = if ind.is_360_cycle { 0.5_f32 } else { 1.0_f32 };
+        let max_deg_lbl = if ind.is_360_cycle {
+            360.0_f32
+        } else {
+            720.0_f32
+        };
+
+        // Compute quantitative gas-exchange metrics directly from live 180-bin port traces
+        let mut ovlp_dp_sum = 0.0_f32;
+        let mut ovlp_cnt = 0usize;
+        let mut ram_dp_peak = -99.0_f32;
+        let mut ram_dp_mean_sum = 0.0_f32;
+        let mut ram_cnt = 0usize;
+        let mut max_port_p = 1.6_f32;
+
+        for (bin, (((&p_in, &p_ex), &p_cyl), (&l_in, &l_ex))) in ind
+            .p_in_port_bar
+            .iter()
+            .zip(ind.p_ex_port_bar.iter())
+            .zip(ind.p_bar.iter())
+            .zip(ind.in_lift.iter().zip(ind.ex_lift.iter()))
+            .enumerate()
+        {
+            max_port_p = max_port_p.max(p_in).max(p_ex);
+            let deg = (bin as f32) * (720.0 / INDICATOR_BINS as f32);
+            if l_in > 0.025 && l_ex > 0.025 {
+                ovlp_dp_sum += p_in - p_ex;
+                ovlp_cnt += 1;
+            }
+            if l_in > 0.025 && l_ex <= 0.025 && deg >= 480.0 && deg <= ind.ivc_deg {
+                let dp_ram = p_in - p_cyl;
+                ram_dp_peak = ram_dp_peak.max(dp_ram);
+                ram_dp_mean_sum += dp_ram;
+                ram_cnt += 1;
+            }
+        }
+        let mean_ovlp_dp = if ovlp_cnt > 0 {
+            ovlp_dp_sum / (ovlp_cnt as f32)
+        } else {
+            0.0
+        };
+        let mean_ram_dp = if ram_cnt > 0 {
+            ram_dp_mean_sum / (ram_cnt as f32)
+        } else {
+            0.0
+        };
+        let ovlp_deg = (ind.evc_deg - ind.ivo_deg).max(0.0) * deg_scale;
+        let bp_kpa = ind.backpressure_bar * 100.0;
+
+        // Top quantitative engineering HUD
+        let (ovlp_tag, ovlp_col) = if ovlp_cnt == 0 {
+            ("OVLP --".to_string(), TEXT_DIM)
+        } else if mean_ovlp_dp >= 0.01 {
+            (format!("OVLP ΔP {mean_ovlp_dp:+.2} bar SCAV"), ACCENT_CYAN)
+        } else if mean_ovlp_dp <= -0.01 {
+            (format!("OVLP ΔP {mean_ovlp_dp:+.2} bar REV"), ACCENT_RED)
+        } else {
+            (format!("OVLP ΔP {mean_ovlp_dp:+.2} bar NEUT"), TEXT_MUTED)
+        };
+        let (ram_tag, ram_col) = if ram_cnt == 0 {
+            ("RAM --".to_string(), TEXT_DIM)
+        } else if mean_ram_dp >= 0.01 {
+            (format!("IVC RAM {ram_dp_peak:+.2} bar"), ACCENT_GREEN)
+        } else {
+            (format!("IVC BLOWBACK {mean_ram_dp:+.2} bar"), ACCENT_AMBER)
+        };
+
+        painter.text(
+            rect.left_top() + egui::vec2(10.0, 6.0),
+            egui::Align2::LEFT_TOP,
+            format!(
+                "GAS EXCHANGE (0°–{max_deg_lbl:.0}°)  |  BP {bp_kpa:.1} kPa  |  VE {:.0}%  |  OVLP {ovlp_deg:.0}°",
+                ind.trapped_ve_pct
+            ),
+            egui::FontId::monospace(10.2),
+            TEXT_PRIMARY,
+        );
+        painter.text(
+            egui::pos2(rect.right() - 10.0, rect.top() + 6.0),
+            egui::Align2::RIGHT_TOP,
+            format!("{ovlp_tag}   ·   {ram_tag}"),
+            egui::FontId::monospace(10.0),
+            if ovlp_cnt > 0 && mean_ovlp_dp < -0.01 {
+                ovlp_col
+            } else if ram_cnt > 0 && mean_ram_dp >= 0.01 {
+                ram_col
+            } else {
+                ovlp_col
+            },
+        );
+
+        let pad_l = 42.0;
+        let pad_r = 12.0;
+        let pad_t = 24.0;
+        let pad_b = 26.0;
+        let pane_gap = 10.0;
+        let inner_h = (rect.height() - pad_t - pad_b - pane_gap).max(100.0);
+        let p_pane_h = (inner_h * 0.67).max(70.0);
+        let l_pane_h = (inner_h - p_pane_h).max(36.0);
+
+        let p_box = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + pad_l, rect.top() + pad_t),
+            egui::pos2(rect.right() - pad_r, rect.top() + pad_t + p_pane_h),
+        );
+        let l_box = egui::Rect::from_min_max(
+            egui::pos2(p_box.left(), p_box.bottom() + pane_gap),
+            egui::pos2(p_box.right(), p_box.bottom() + pane_gap + l_pane_h),
+        );
+
+        for box_r in [p_box, l_box] {
+            painter.rect_filled(box_r, 3.0, egui::Color32::from_rgb(13, 17, 25));
+            painter.rect_stroke(box_r, 3.0, egui::Stroke::new(1.0_f32, BORDER_SUBTLE));
+        }
+
+        let deg_to_x =
+            |deg: f32| -> f32 { p_box.left() + (deg / 720.0).clamp(0.0, 1.0) * p_box.width() };
+        let y_max_p = ((max_port_p * 1.18 * 2.0).ceil() * 0.5).clamp(2.5, 4.5);
+        let p_to_y =
+            |p: f32| -> f32 { p_box.bottom() - (p / y_max_p).clamp(0.0, 1.0) * p_box.height() };
+        let lift_to_y =
+            |l: f32| -> f32 { l_box.bottom() - (l / 1.25).clamp(0.0, 1.0) * l_box.height() };
+
+        // Vertical valve-overlap highlight band across both panes
+        if ind.evc_deg > ind.ivo_deg {
+            let x_ivo = deg_to_x(ind.ivo_deg);
+            let x_evc = deg_to_x(ind.evc_deg);
+            let band_col = if mean_ovlp_dp >= 0.0 {
+                egui::Color32::from_rgba_unmultiplied(58, 208, 252, 18)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(245, 78, 68, 22)
+            };
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x_ivo, p_box.top()),
+                    egui::pos2(x_evc, p_box.bottom()),
+                ),
+                0.0,
+                band_col,
+            );
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x_ivo, l_box.top()),
+                    egui::pos2(x_evc, l_box.bottom()),
+                ),
+                0.0,
+                band_col,
+            );
+        }
+
+        // Shared vertical crank-angle grid lines (180° BDC, 360° TDC Overlap, 540° BDC)
+        let grid_col = egui::Color32::from_rgb(24, 30, 42);
+        for &(deg, lbl_720, lbl_360, highlight) in &[
+            (180.0_f32, "180° BDC", "90°", false),
+            (360.0_f32, "360° TDC OVLP", "180°", true),
+            (540.0_f32, "540° BDC", "270°", false),
+        ] {
+            let x = deg_to_x(deg);
+            let stroke = if highlight {
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(168, 132, 255, 85),
+                )
+            } else {
+                egui::Stroke::new(1.0_f32, grid_col)
+            };
+            painter.line_segment(
+                [egui::pos2(x, p_box.top()), egui::pos2(x, p_box.bottom())],
+                stroke,
+            );
+            painter.line_segment(
+                [egui::pos2(x, l_box.top()), egui::pos2(x, l_box.bottom())],
+                stroke,
+            );
+            painter.text(
+                egui::pos2(x, l_box.bottom() + 2.0),
+                egui::Align2::CENTER_TOP,
+                if ind.is_360_cycle { lbl_360 } else { lbl_720 },
+                egui::FontId::monospace(8.3),
+                if highlight { ACCENT_VIOLET } else { TEXT_DIM },
+            );
+        }
+
+        // Horizontal pressure grid lines & 1.0 bar ATM reference
+        let p_step = if y_max_p > 3.5 { 1.0_f32 } else { 0.5_f32 };
+        let mut p_tick = p_step;
+        while p_tick < y_max_p - 0.01 {
+            let y = p_to_y(p_tick);
+            let is_atm = (p_tick - 1.0).abs() < 0.01;
+            painter.line_segment(
+                [egui::pos2(p_box.left(), y), egui::pos2(p_box.right(), y)],
+                egui::Stroke::new(
+                    1.0_f32,
+                    if is_atm {
+                        egui::Color32::from_rgba_unmultiplied(138, 152, 174, 95)
+                    } else {
+                        grid_col
+                    },
+                ),
+            );
+            painter.text(
+                egui::pos2(p_box.left() - 4.0, y),
+                egui::Align2::RIGHT_CENTER,
+                if is_atm {
+                    "1.0".to_string()
+                } else {
+                    format!("{p_tick:.1}")
+                },
+                egui::FontId::monospace(8.3),
+                if is_atm { TEXT_MUTED } else { TEXT_DIM },
+            );
+            p_tick += p_step;
+        }
+        painter.text(
+            egui::pos2(p_box.left() - 4.0, p_box.top() + 2.0),
+            egui::Align2::RIGHT_TOP,
+            format!("{y_max_p:.1}b"),
+            egui::FontId::monospace(8.3),
+            TEXT_DIM,
+        );
+        painter.text(
+            egui::pos2(l_box.left() - 4.0, l_box.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "LIFT",
+            egui::FontId::monospace(8.0),
+            TEXT_DIM,
+        );
+
+        // Shaded delta zones (Overlap Scavenging vs Reversion & Late-Intake Ram-Charging vs Blowback)
+        let bin_w_deg = 720.0 / (INDICATOR_BINS as f32);
+        for bin in 0..(INDICATOR_BINS - 1) {
+            let d0 = (bin as f32) * bin_w_deg;
+            let d1 = ((bin + 1) as f32) * bin_w_deg;
+            let x0 = deg_to_x(d0);
+            let x1 = deg_to_x(d1);
+
+            let l_in0 = ind.in_lift[bin];
+            let l_ex0 = ind.ex_lift[bin];
+            let p_in0 = ind.p_in_port_bar[bin];
+            let p_in1 = ind.p_in_port_bar[bin + 1];
+            let p_ex0 = ind.p_ex_port_bar[bin];
+            let p_ex1 = ind.p_ex_port_bar[bin + 1];
+
+            // 1. Overlap zone (both valves open): P_in vs P_ex
+            if l_in0 > 0.025 && l_ex0 > 0.025 {
+                let col = if (p_in0 + p_in1) >= (p_ex0 + p_ex1) {
+                    egui::Color32::from_rgba_unmultiplied(58, 208, 252, 72)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(245, 78, 68, 78)
+                };
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(x0, p_to_y(p_in0)),
+                        egui::pos2(x1, p_to_y(p_in1)),
+                        egui::pos2(x1, p_to_y(p_ex1)),
+                        egui::pos2(x0, p_to_y(p_ex0)),
+                    ],
+                    col,
+                    egui::Stroke::NONE,
+                ));
+            } else if l_in0 > 0.025 && d0 >= 480.0 && d0 <= ind.ivc_deg {
+                // 2. Late-intake ram-charging vs blowback: P_in vs P_cyl
+                let pc0 = ind.p_bar[bin].min(y_max_p);
+                let pc1 = ind.p_bar[bin + 1].min(y_max_p);
+                let col = if (p_in0 + p_in1) >= (pc0 + pc1) {
+                    egui::Color32::from_rgba_unmultiplied(52, 206, 130, 62)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(255, 182, 54, 58)
+                };
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        egui::pos2(x0, p_to_y(p_in0)),
+                        egui::pos2(x1, p_to_y(p_in1)),
+                        egui::pos2(x1, p_to_y(pc1)),
+                        egui::pos2(x0, p_to_y(pc0)),
+                    ],
+                    col,
+                    egui::Stroke::NONE,
+                ));
+            }
+        }
+
+        // Plot P_cyl (zoomed), P_ex_port, and P_in_port
+        let mut pts_cyl = Vec::with_capacity(INDICATOR_BINS);
+        let mut pts_ex = Vec::with_capacity(INDICATOR_BINS);
+        let mut pts_in = Vec::with_capacity(INDICATOR_BINS);
+        let mut pts_lex = Vec::with_capacity(INDICATOR_BINS);
+        let mut pts_lin = Vec::with_capacity(INDICATOR_BINS);
+
+        for (bin, (((&pc, &pe), &pi), (&li, &le))) in ind
+            .p_bar
+            .iter()
+            .zip(ind.p_ex_port_bar.iter())
+            .zip(ind.p_in_port_bar.iter())
+            .zip(ind.in_lift.iter().zip(ind.ex_lift.iter()))
+            .enumerate()
+        {
+            let x = deg_to_x((bin as f32) * bin_w_deg);
+            pts_cyl.push(egui::pos2(x, p_to_y(pc.min(y_max_p))));
+            pts_ex.push(egui::pos2(x, p_to_y(pe)));
+            pts_in.push(egui::pos2(x, p_to_y(pi)));
+            pts_lex.push(egui::pos2(x, lift_to_y(le)));
+            pts_lin.push(egui::pos2(x, lift_to_y(li)));
+        }
+
+        painter.add(egui::Shape::line(
+            pts_cyl,
+            egui::Stroke::new(
+                1.3_f32,
+                egui::Color32::from_rgba_unmultiplied(195, 182, 245, 165),
+            ),
+        ));
+        painter.add(egui::Shape::line(
+            pts_ex,
+            egui::Stroke::new(2.0_f32, ACCENT_AMBER),
+        ));
+        painter.add(egui::Shape::line(
+            pts_in,
+            egui::Stroke::new(2.0_f32, ACCENT_CYAN),
+        ));
+
+        // Valve lift curves in lower pane + event labels
+        painter.add(egui::Shape::line(
+            pts_lex,
+            egui::Stroke::new(1.8_f32, ACCENT_AMBER),
+        ));
+        painter.add(egui::Shape::line(
+            pts_lin,
+            egui::Stroke::new(1.8_f32, ACCENT_CYAN),
+        ));
+
+        for &(deg, tag, col, align_top) in &[
+            (ind.evo_deg, "EVO", ACCENT_AMBER, true),
+            (ind.evc_deg, "EVC", ACCENT_AMBER, false),
+            (ind.ivo_deg, "IVO", ACCENT_CYAN, true),
+            (ind.ivc_deg, "IVC", ACCENT_CYAN, false),
+        ] {
+            let x = deg_to_x(deg);
+            painter.line_segment(
+                [egui::pos2(x, l_box.top()), egui::pos2(x, l_box.bottom())],
+                egui::Stroke::new(
+                    1.0_f32,
+                    egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 110),
+                ),
+            );
+            let y_lbl = if align_top {
+                l_box.top() + 2.0
+            } else {
+                l_box.bottom() - 2.0
+            };
+            painter.text(
+                egui::pos2(x + 2.0, y_lbl),
+                if align_top {
+                    egui::Align2::LEFT_TOP
+                } else {
+                    egui::Align2::LEFT_BOTTOM
+                },
+                format!("{tag} {:.0}°", deg * deg_scale),
+                egui::FontId::monospace(8.0),
+                col,
+            );
+        }
+
+        // Live crank cursor across both panes
+        let cx = deg_to_x(ind.crank_deg);
+        let cur_stroke = egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 70),
+        );
+        painter.line_segment(
+            [egui::pos2(cx, p_box.top()), egui::pos2(cx, p_box.bottom())],
+            cur_stroke,
+        );
+        painter.line_segment(
+            [egui::pos2(cx, l_box.top()), egui::pos2(cx, l_box.bottom())],
+            cur_stroke,
+        );
+
+        // Compact colour legend inside top-left of pressure pane (DPI-safe fixed columns)
+        let ly = p_box.top() + 8.0;
+        for &(dx, col, txt) in &[
+            (10.0_f32, ACCENT_CYAN, "Intake Port (1D)"),
+            (126.0_f32, ACCENT_AMBER, "Exhaust Port (1D)"),
+            (
+                248.0_f32,
+                egui::Color32::from_rgb(195, 182, 245),
+                "Cylinder (zoom)",
+            ),
+        ] {
+            let x = p_box.left() + dx;
+            painter.circle_filled(egui::pos2(x, ly), 3.0, col);
+            painter.text(
+                egui::pos2(x + 6.0, ly),
+                egui::Align2::LEFT_CENTER,
+                txt,
+                egui::FontId::monospace(8.5),
+                TEXT_MUTED,
             );
         }
     }

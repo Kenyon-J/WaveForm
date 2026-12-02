@@ -67,6 +67,7 @@ pub(super) enum SpectrumViewMode {
     Waterfall,
     Campbell,
     Split,
+    GasExchange,
     Indicator,
     Dyno,
 }

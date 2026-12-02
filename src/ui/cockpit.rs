@@ -918,12 +918,13 @@ impl ExhaustApp {
                 // 7. Load Mode Selector + Inline Shift Paddles / Dyno Pull Trigger
                 let prev_load = self.params.load_mode;
                 ui.horizontal(|ui| {
-                    let seg_w = ((ui.available_width() - 18.0) / 4.0).max(60.0);
+                    let seg_w = ((ui.available_width() - 24.0) / 5.0).max(52.0);
                     for (mode, lbl) in [
                         (LoadMode::Neutral, "Neutral"),
-                        (LoadMode::SixSpeedPull, "Gear Pull"),
-                        (LoadMode::DynoHold, "Dyno Hold"),
-                        (LoadMode::DynoPull, "Dyno Pull"),
+                        (LoadMode::SixSpeedPull, "Gear"),
+                        (LoadMode::DynoHold, "Dyno"),
+                        (LoadMode::DynoPull, "Pull"),
+                        (LoadMode::SimBridge, "Sim"),
                     ] {
                         let selected = self.params.load_mode == mode;
                         if ui
@@ -931,12 +932,17 @@ impl ExhaustApp {
                                 [seg_w, 22.0],
                                 egui::SelectableLabel::new(
                                     selected,
-                                    egui::RichText::new(lbl).size(10.5),
+                                    egui::RichText::new(lbl).size(10.0),
                                 ),
                             )
                             .clicked()
                         {
                             self.params.load_mode = mode;
+                            if mode == LoadMode::SimBridge && self.sim_bridge.is_none() {
+                                self.start_sim_bridge();
+                            } else if mode != LoadMode::SimBridge && self.sim_bridge.is_some() {
+                                self.stop_sim_bridge();
+                            }
                         }
                     }
                 });
@@ -1042,6 +1048,13 @@ impl ExhaustApp {
                     LoadMode::DynoHold => "Dyno brake pins 100% WOT load at Target RPM",
                     LoadMode::DynoPull => {
                         "Automated 100% WOT sweep -> live Torque/HP & Campbell map [P]"
+                    }
+                    LoadMode::SimBridge => {
+                        if self.sim_bridge_snapshot.connected {
+                            "LIVE UDP Sim Telemetry (BeamNG OutGauge / JSON) driving engine"
+                        } else {
+                            "Waiting for UDP telemetry on port (configure in Studio tab)"
+                        }
                     }
                 };
                 ui.label(

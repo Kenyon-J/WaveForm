@@ -50,6 +50,14 @@ pub struct V6Engine {
     exhaust_flow: ExhaustFlowState,
     /// Per-cylinder 1D intake runner length (m) for emergent Blair/Winterbone ram-wave tuning.
     intake_runner_len_m: f32,
+    /// User camshaft duration offset (`-16..=+36°` CA; `0.0` = factory cam profile).
+    cam_duration_offset_deg: f32,
+    /// User camshaft Lobe Separation Angle offset (`-8..=+8°` CA; negative = tighter LSA / more overlap).
+    cam_lsa_offset_deg: f32,
+    /// Live external telemetry targets when `load_mode == LoadMode::SimBridge` (e.g. BeamNG OutGauge).
+    sim_rpm: f64,
+    sim_gear: u8,
+    sim_speed_kmh: f32,
     /// Analog throttle pedal position (`0.0..=1.0`, overrides idle when > 0.01).
     analog_throttle: f32,
     /// Jacobs compression-release engine brake toggle (Diesel engines).
@@ -175,6 +183,11 @@ impl V6Engine {
             intake_type: mode.default_intake(),
             exhaust_flow: ExhaustFlowState::default(),
             intake_runner_len_m: init_runner_len,
+            cam_duration_offset_deg: 0.0,
+            cam_lsa_offset_deg: 0.0,
+            sim_rpm: spec.idle_rpm as f64,
+            sim_gear: 0,
+            sim_speed_kmh: 0.0,
             analog_throttle: 0.0,
             jake_brake_enabled: false,
             jake_brake_active: false,
@@ -402,6 +415,19 @@ impl V6Engine {
     #[inline]
     pub fn set_intake_runner_length(&mut self, length_m: f32) {
         self.intake_runner_len_m = length_m.clamp(0.10, 0.65);
+    }
+
+    #[inline]
+    pub fn set_cam_tuning(&mut self, duration_offset_deg: f32, lsa_offset_deg: f32) {
+        self.cam_duration_offset_deg = duration_offset_deg.clamp(-16.0, 36.0);
+        self.cam_lsa_offset_deg = lsa_offset_deg.clamp(-8.0, 8.0);
+    }
+
+    #[inline]
+    pub fn set_sim_bridge_state(&mut self, rpm: f64, gear: u8, speed_kmh: f32) {
+        self.sim_rpm = rpm.clamp(0.0, 22_000.0);
+        self.sim_gear = gear;
+        self.sim_speed_kmh = speed_kmh.max(0.0);
     }
 
     #[inline]
@@ -781,6 +807,7 @@ impl V6Engine {
     pub fn current_gear(&self) -> u8 {
         match self.load_mode {
             LoadMode::SixSpeedPull => (self.gear_idx + 1) as u8,
+            LoadMode::SimBridge => self.sim_gear,
             _ => 0,
         }
     }
@@ -789,6 +816,7 @@ impl V6Engine {
     pub fn speed_kmh(&self) -> f32 {
         match self.load_mode {
             LoadMode::SixSpeedPull => (self.vehicle_speed_mps * 3.6) as f32,
+            LoadMode::SimBridge => self.sim_speed_kmh,
             _ => 0.0,
         }
     }
@@ -1024,8 +1052,14 @@ impl V6Engine {
             self.wastegate_open = 0.0;
             self.vgt_vane_pos = 0.85;
             self.indicator.p_bar.fill(1.0);
+            self.indicator.p_in_port_bar.fill(1.0);
+            self.indicator.p_ex_port_bar.fill(1.0);
+            self.indicator.in_lift.fill(0.0);
+            self.indicator.ex_lift.fill(0.0);
             self.indicator.peak_p_bar = 1.0;
             self.indicator.peak_dp_per_ms = 0.0;
+            self.indicator.backpressure_bar = 0.0;
+            self.indicator.trapped_ve_pct = 0.0;
             self.jake_brake_active = false;
             self.launch_active = false;
             self.launch_cut_now = false;
@@ -1508,6 +1542,17 @@ impl V6Engine {
             ov
         } else if let Some(bark_thr) = cold_catch_bark_thr {
             bark_thr
+        } else if self.load_mode == LoadMode::SimBridge {
+            // Live external sim (e.g. BeamNG OutGauge): obey real sim pedal directly so
+            // high-RPM engine braking / overrun produces authentic 0% throttle pops & BOV flutter,
+            // with minimal idle-air bypass only at idle speeds when the sim engine is running.
+            if driver_pedal > 0.015 {
+                driver_pedal
+            } else if self.sim_rpm > 120.0 && self.rpm < idle_rpm + 120.0 {
+                0.04
+            } else {
+                0.0
+            }
         } else if pedal_active {
             driver_pedal
         } else if self.load_mode == LoadMode::SixSpeedPull && self.gear_idx > 0 {
@@ -1675,10 +1720,23 @@ impl V6Engine {
             Some(v_rpm) => ((self.rpm as f32 - (v_rpm - 50.0)) / 140.0).clamp(0.0, 1.0),
             None => 0.0,
         };
-        let eff_evo = spec.evo_deg - 11.0 * (vtec_blend as f64);
-        let eff_evc = spec.evc_deg + 11.0 * (vtec_blend as f64);
-        let eff_ivo = spec.ivo_deg - 16.0 * (vtec_blend as f64);
-        let eff_ivc = spec.ivc_deg + 22.0 * (vtec_blend as f64);
+        let (eff_evo, eff_evc, eff_ivo, eff_ivc) = if has_poppet_valves {
+            let cam_hd = 0.5 * (self.cam_duration_offset_deg as f64);
+            let cam_lsa = self.cam_lsa_offset_deg as f64;
+            (
+                (spec.evo_deg - 11.0 * (vtec_blend as f64) - cam_hd - cam_lsa).clamp(70.0, 175.0),
+                (spec.evc_deg + 11.0 * (vtec_blend as f64) + cam_hd - cam_lsa).clamp(350.0, 445.0),
+                (spec.ivo_deg - 16.0 * (vtec_blend as f64) - cam_hd + cam_lsa).clamp(275.0, 370.0),
+                (spec.ivc_deg + 22.0 * (vtec_blend as f64) + cam_hd + cam_lsa).clamp(545.0, 665.0),
+            )
+        } else {
+            (
+                spec.evo_deg - 11.0 * (vtec_blend as f64),
+                spec.evc_deg + 11.0 * (vtec_blend as f64),
+                spec.ivo_deg - 16.0 * (vtec_blend as f64),
+                spec.ivc_deg + 22.0 * (vtec_blend as f64),
+            )
+        };
         let cam_lift_scale = if spec.vtec_rpm.is_some() {
             0.85 + 0.40 * vtec_blend
         } else if self.mode == EngineMode::NissanVq37Vhr {
@@ -1686,13 +1744,18 @@ impl V6Engine {
             0.84 + 0.30 * rpm_norm * (0.35 + 0.65 * self.throttle)
         } else {
             1.0
-        };
+        } * (1.0 + 0.0035 * self.cam_duration_offset_deg).clamp(0.92, 1.14);
         // Exhaust port opening ramp:
         // - 2-Stroke (`GP250`): razor-sharp piston-uncovered exhaust port (`open_tau ≈ 3.6°`) -> metallic ping/brap!
         // - Wankel Rotary (`13B-REW`): apex seal uncovers peripheral port in ~4.2° -> authentic sharp rotary brap!
         // - BMW M3 S65B40 (Double-VANOS 8-ITB): high-acceleration motorsport exhaust cam -> ripping metallic V8 bark!
         // - Nissan VVEL (`VQ37VHR`): aggressive high-RPM lift & blowdown steepening -> crisp brass harmonics!
         // - 4-stroke Piston (Petrol/Diesel): smooth DOHC poppet-valve cam flank (~10.5–17.5° CA).
+        let cam_flank_shift = if has_poppet_valves {
+            (self.cam_duration_offset_deg * 0.09).clamp(-1.5, 3.2)
+        } else {
+            0.0
+        };
         let open_tau_deg = if is_two_stroke {
             (4.2 - 0.8 * self.throttle).clamp(3.3, 4.4)
         } else if is_rotary {
@@ -1701,14 +1764,15 @@ impl V6Engine {
             // `1.65°` supersonic shockfront at WOT for blazing 8x/12x/16x/20x harmonics!
             (4.1 - 2.45 * self.throttle).clamp(1.65, 4.2)
         } else if self.mode == EngineMode::BmwS65V8 {
-            (11.6 - 3.6 * self.throttle - 1.8 * rpm_norm).clamp(7.0, 12.0)
+            (11.6 - 3.6 * self.throttle - 1.8 * rpm_norm - cam_flank_shift).clamp(6.2, 13.0)
         } else if self.mode == EngineMode::NissanVq37Vhr {
-            (13.8 - 3.6 * self.throttle - 2.0 * rpm_norm).clamp(8.0, 14.0)
+            (13.8 - 3.6 * self.throttle - 2.0 * rpm_norm - cam_flank_shift).clamp(7.0, 14.5)
         } else if self.mode == EngineMode::Custom {
             let cam = self.custom_config.cam_profile;
-            (16.8 - 6.8 * cam - 3.2 * self.throttle - 2.0 * vtec_blend).clamp(6.8, 17.5)
+            (16.8 - 6.8 * cam - 3.2 * self.throttle - 2.0 * vtec_blend - cam_flank_shift)
+                .clamp(6.2, 18.0)
         } else {
-            (16.5 - 3.5 * self.throttle - 2.2 * vtec_blend).clamp(10.5, 17.5)
+            (16.5 - 3.5 * self.throttle - 2.2 * vtec_blend - cam_flank_shift).clamp(7.5, 18.0)
         };
 
         // 2-Stroke Expansion-Chamber Powerband ("On The Pipe" @ ~7,800–12,000 RPM):
@@ -1865,8 +1929,11 @@ impl V6Engine {
                 // idle tapering to realistic ~3.2% well-mixed cylinder stability at 100% WOT):
                 // High-overlap motorsport cams (LFA V10, Ferrari V12/458, GT3) also exhibit higher
                 // residual gas dilution at idle vacuum -> organic cammy exotic idle lope!
-                let overlap_deg = (spec.evc_deg - spec.ivo_deg).max(0.0) as f32;
-                let cam_idle_lope = ((overlap_deg - 16.0) / 14.0).clamp(0.0, 1.0)
+                let base_overlap_deg = (spec.evc_deg - spec.ivo_deg).max(0.0) as f32;
+                let live_overlap_deg = (eff_evc - eff_ivo).max(0.0) as f32;
+                let extra_overlap = (live_overlap_deg - base_overlap_deg).max(0.0);
+                let cam_idle_lope = (((base_overlap_deg - 16.0) / 14.0).clamp(0.0, 1.0)
+                    + (extra_overlap / 18.0).clamp(0.0, 1.4))
                     * (idle_weight as f32)
                     * (1.0 - self.throttle);
                 let cov_scale = 0.032 + 0.115 * (1.0 - self.throttle) + 0.14 * cam_idle_lope;
@@ -1933,7 +2000,7 @@ impl V6Engine {
                     // High-overlap race peripheral ports (R26B 787B: overlap ~90°) dilute alternate
                     // idle charges with residual exhaust gas, causing rhythmic miss -> clean-scavenge
                     // -> crisp firing brap that vanishes the instant throttle opens!
-                    let port_aggr = ((overlap_deg - 42.0) / 52.0).clamp(0.18, 1.0);
+                    let port_aggr = ((base_overlap_deg - 42.0) / 52.0).clamp(0.18, 1.0);
                     let idle_vac_gate = (1.0 - self.throttle / 0.14).clamp(0.0, 1.0);
                     cyl.rotary_egr = (cyl.rotary_egr + (0.34 + 0.56 * port_aggr) * idle_vac_gate)
                         .clamp(0.0, 1.5);
@@ -2065,9 +2132,36 @@ impl V6Engine {
                     } else {
                         1.0
                     };
+                    // User Camshaft & 4-2-1 Tri-Y Collector VE shaping (strictly 1.0 at factory defaults):
+                    // - Longer cam duration / tighter LSA trades low-RPM reversion for strong top-end breathing!
+                    // - 4-2-1 Tri-Y paired collector broadens mid-range scavenging torque (35–75% RPM).
+                    let user_cam_ve = if has_poppet_valves
+                        && (self.cam_duration_offset_deg.abs() > 0.05
+                            || self.cam_lsa_offset_deg.abs() > 0.05)
+                    {
+                        let dur_n = (self.cam_duration_offset_deg / 30.0).clamp(-0.6, 1.2);
+                        let lsa_n = (-self.cam_lsa_offset_deg / 8.0).clamp(-1.0, 1.0); // +ve = tighter LSA / more overlap
+                        let lo_w = (1.0 - (rpm_norm / 0.48).clamp(0.0, 1.0)).powi(2);
+                        let hi_u = ((rpm_norm - 0.42) / 0.55).clamp(0.0, 1.0);
+                        let hi_w = hi_u * hi_u * (3.0 - 2.0 * hi_u);
+                        (1.0 - (0.09 * dur_n + 0.05 * lsa_n) * lo_w
+                            + (0.11 * dur_n + 0.04 * lsa_n) * hi_w)
+                            .clamp(0.80, 1.20)
+                    } else {
+                        1.0
+                    };
+                    let tri_y_ve = if self.exhaust_flow.is_tri_y {
+                        let mid_bell = (-((rpm_norm - 0.54) / 0.24).powi(2)).exp();
+                        let top_taper = ((rpm_norm - 0.84) / 0.16).clamp(0.0, 1.0);
+                        1.0 + 0.042 * mid_bell - 0.016 * top_taper
+                    } else {
+                        1.0
+                    };
                     let vtec_ve = (1.0 + 0.16 * vtec_blend + 0.56 * two_stroke_pipe_band)
                         * hw_ve_mult
-                        * pneu_cam_ve;
+                        * pneu_cam_ve
+                        * user_cam_ve
+                        * tri_y_ve;
                     let q_fuel = 22.0 * ve_bias * energy_jitter * vtec_ve;
                     let eff_charge = if cyl.fresh_air <= 1.4 {
                         cyl.fresh_air.max(0.0)
@@ -2411,15 +2505,31 @@ impl V6Engine {
 
             let dp_per_ms = dp_signed.max(0.0);
             if cyl_num == 1 {
-                // Capture Cylinder 1's real-time 720° thermodynamic P-θ & P-V indicator diagram
+                // Capture Cylinder 1's real-time 720° thermodynamic P-θ, P-V & Gas-Exchange traces
                 let bin =
                     (((theta / 720.0) * (INDICATOR_BINS as f64)) as usize).min(INDICATOR_BINS - 1);
                 let vc_min = 1.0 / (cr - 1.0).max(4.0);
                 let v_norm = ((vol - vc_min) / 1.0).clamp(0.0, 1.0);
+                let ex_wave_gain_vis = 1.6 + 1.4 * self.throttle;
+                let p_pl_vis = (((GAMMA - 1.0) * self.plenum_energy) / v_plenum).clamp(0.05, 3.25);
+                let p_in_port_vis = (p_pl_vis + 1.85 * p_in_wave).clamp(0.06, 4.2);
+                let p_ex_port_vis = (P_ATM + p_backpressure_bar + ex_wave_gain_vis * p_bwd_bar
+                    - (0.08 + 0.10 * self.throttle) * cyl.u_ex_slug.max(0.0))
+                .clamp(0.18, 4.8);
                 self.indicator.p_bar[bin] = p_now;
                 self.indicator.v_norm[bin] = v_norm;
+                self.indicator.p_in_port_bar[bin] = p_in_port_vis;
+                self.indicator.p_ex_port_bar[bin] = p_ex_port_vis;
+                self.indicator.in_lift[bin] = l_in;
+                self.indicator.ex_lift[bin] = l_ex;
+                self.indicator.backpressure_bar = p_backpressure_bar;
+                if cyl.fresh_air > 0.01 {
+                    self.indicator.trapped_ve_pct = (cyl.fresh_air * 100.0).clamp(0.0, 260.0);
+                }
                 self.indicator.crank_deg = theta as f32;
                 self.indicator.evo_deg = eff_evo as f32;
+                self.indicator.evc_deg = eff_evc as f32;
+                self.indicator.ivo_deg = eff_ivo as f32;
                 self.indicator.ivc_deg = eff_ivc as f32;
                 self.indicator.is_360_cycle = is_360_cycle;
                 self.ind_cycle_peak_p = self.ind_cycle_peak_p.max(p_now);
@@ -2546,6 +2656,15 @@ impl V6Engine {
         } else if let Some(forced_rpm) = shift_override_rpm {
             self.rpm_rate = (forced_rpm - self.rpm) / dt;
             self.rpm = forced_rpm.clamp(idle_rpm * 0.85, redline_rpm + 50.0);
+        } else if self.load_mode == LoadMode::SimBridge {
+            // External Sim Telemetry Bridge (BeamNG OutGauge / UDP):
+            // Track external driveline RPM smoothly (~18 ms time constant) while letting
+            // real 0D cylinder thermodynamics, throttle load, boost & overrun react organically!
+            let target = self.sim_rpm.clamp(0.0, redline_rpm + 350.0);
+            let alpha = 1.0 - (-dt / 0.018).exp();
+            let prev_rpm = self.rpm;
+            self.rpm = (self.rpm + (target - self.rpm) * alpha).clamp(0.0, redline_rpm + 350.0);
+            self.rpm_rate = (self.rpm - prev_rpm) / dt;
         } else if self.load_mode == LoadMode::SixSpeedPull && !launch_holding_clutch {
             // EXACT NEWTONIAN LONGITUDINAL VEHICLE DYNAMICS:
             //   d(RPM)/dt = (tau_crank * c_w - (F_aero + F_roll) * K_g) / (m_veh * K_g^2 + I_fly * c_w^2)
@@ -2655,7 +2774,7 @@ impl V6Engine {
                     let dyno_brake = over_target * 2.85 * engine_size_scale;
                     (0.42, dyno_brake)
                 }
-                LoadMode::DynoPull => {
+                LoadMode::DynoPull | LoadMode::SimBridge => {
                     if self.dyno_pull_phase == DynoPullPhase::Sweeping {
                         // Eddy-current chassis-dyno sweep brake: pins RPM cleanly along the controlled
                         // ramp so boost spools fully and the live 0D torque/power curve traces smoothly!
@@ -2818,7 +2937,7 @@ impl V6Engine {
         // 7. Exhaust thermal state & bulk gas velocity
         let load_heat_bonus = if matches!(
             self.load_mode,
-            LoadMode::SixSpeedPull | LoadMode::DynoHold | LoadMode::DynoPull
+            LoadMode::SixSpeedPull | LoadMode::DynoHold | LoadMode::DynoPull | LoadMode::SimBridge
         ) && self.throttle > 0.7
         {
             0.14
