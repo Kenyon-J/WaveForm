@@ -120,8 +120,8 @@ impl ExhaustApp {
         let search_start = search_end.saturating_sub(SCOPE_WINDOW * 2);
 
         let mut peak = 0.0f32;
-        for i in search_start..len {
-            peak = peak.max(self.history[i].abs());
+        for &sample in self.history.iter().take(len).skip(search_start) {
+            peak = peak.max(sample.abs());
         }
 
         // If essentially silent, just show latest window
@@ -560,7 +560,13 @@ impl ExhaustApp {
         let bin_hz = sr / (FFT_SIZE as f32);
         let mut points = Vec::with_capacity(512);
 
-        for k in 1..(FFT_SIZE / 2) {
+        for (k, &db) in self
+            .spectrum_db
+            .iter()
+            .enumerate()
+            .take(FFT_SIZE / 2)
+            .skip(1)
+        {
             let f = k as f32 * bin_hz;
             if f < f_min {
                 continue;
@@ -569,7 +575,7 @@ impl ExhaustApp {
                 break;
             }
             let x = freq_to_x(f);
-            let y = db_to_y(self.spectrum_db[k]);
+            let y = db_to_y(db);
             points.push(egui::pos2(x, y));
         }
 
@@ -608,10 +614,16 @@ impl ExhaustApp {
             let db_offset = if self.ref_wav_level_match {
                 let mut live_acc = 0.0f32;
                 let mut live_cnt = 0usize;
-                for k in 1..(FFT_SIZE / 2) {
+                for (k, &db) in self
+                    .spectrum_db
+                    .iter()
+                    .enumerate()
+                    .take(FFT_SIZE / 2)
+                    .skip(1)
+                {
                     let f = k as f32 * bin_hz;
                     if (30.0..=4000.0).contains(&f) {
-                        live_acc += self.spectrum_db[k];
+                        live_acc += db;
                         live_cnt += 1;
                     }
                 }
@@ -638,10 +650,16 @@ impl ExhaustApp {
             let mut l_tot = 1e-18f64;
             let mut l_low = 0.0f64;
             let mut l_hi = 0.0f64;
-            for k in 1..(FFT_SIZE / 2) {
+            for (k, &db) in self
+                .spectrum_db
+                .iter()
+                .enumerate()
+                .take(FFT_SIZE / 2)
+                .skip(1)
+            {
                 let f = k as f32 * bin_hz;
                 if (25.0..=5000.0).contains(&f) {
-                    let pwr = 10.0_f64.powf(self.spectrum_db[k] as f64 / 10.0);
+                    let pwr = 10.0_f64.powf(db as f64 / 10.0);
                     l_tot += pwr;
                     if f < 500.0 {
                         l_low += pwr;

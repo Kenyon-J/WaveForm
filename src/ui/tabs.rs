@@ -312,8 +312,10 @@ impl ExhaustApp {
                     .default_open(fault_count > 0)
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            for c_idx in 0..n_cyl {
-                                let fault = self.params.cyl_faults[c_idx];
+                            for (c_idx, fault_slot) in
+                                self.params.cyl_faults.iter_mut().enumerate().take(n_cyl)
+                            {
+                                let fault = *fault_slot;
                                 let (tag, bg) = match fault {
                                     CylinderFault::Healthy => (
                                         format!("C{}", c_idx + 1),
@@ -345,7 +347,7 @@ impl ExhaustApp {
                                     )
                                     .clicked()
                                 {
-                                    self.params.cyl_faults[c_idx] = fault.cycle_next();
+                                    *fault_slot = fault.cycle_next();
                                 }
                             }
                         });

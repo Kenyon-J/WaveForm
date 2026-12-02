@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Joshua Kenyon"]
 license = "MIT"
+repository = "https://github.com/Kenyon-J/WaveForm"
 readme = "README.md"
 description = "Real-time 0D thermodynamic & 1D acoustic waveguide multi-architecture engine and exhaust simulator"
 keywords = ["audio", "dsp", "simulation", "engine", "acoustics"]

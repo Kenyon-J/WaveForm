@@ -70,7 +70,7 @@ Prebuilt binaries for **Windows (`.exe`)** and **Linux (`.AppImage`)** are publi
 ### Run
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/Kenyon-J/WaveForm.git
 cd WaveForm
 cargo run --release
 ```
