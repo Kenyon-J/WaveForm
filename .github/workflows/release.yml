@@ -1,0 +1,135 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-appimage:
+    name: Build Linux AppImage (x86_64)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio and GUI dev libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libgtk-3-dev \
+            libgl1-mesa-dev \
+            file
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Assemble AppDir and build AppImage
+        run: |
+          set -euo pipefail
+          rm -rf AppDir
+          mkdir -p AppDir/usr/bin \
+                   AppDir/usr/share/applications \
+                   AppDir/usr/share/icons/hicolor/256x256/apps
+
+          cp target/release/waveform AppDir/usr/bin/waveform
+          chmod +x AppDir/usr/bin/waveform
+
+          cp packaging/linux/waveform.desktop AppDir/waveform.desktop
+          cp packaging/linux/waveform.desktop AppDir/usr/share/applications/waveform.desktop
+
+          cp assets/waveform.png AppDir/waveform.png
+          cp assets/waveform.png AppDir/usr/share/icons/hicolor/256x256/apps/waveform.png
+          ln -sf waveform.png AppDir/.DirIcon
+
+          cat <<'EOF' > AppDir/AppRun
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/waveform" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+
+          curl -fsSL -o appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x appimagetool
+
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool AppDir WaveForm-x86_64.AppImage
+          chmod +x WaveForm-x86_64.AppImage
+          ls -lh WaveForm-x86_64.AppImage
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WaveForm-x86_64-AppImage
+          path: WaveForm-x86_64.AppImage
+
+  build-windows:
+    name: Build Windows Executable (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Stage Windows executable
+        shell: pwsh
+        run: |
+          Copy-Item target\release\waveform.exe WaveForm-x86_64-windows.exe
+          Get-Item WaveForm-x86_64-windows.exe
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WaveForm-x86_64-windows
+          path: WaveForm-x86_64-windows.exe
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-appimage, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: dist
+        run: |
+          sha256sum WaveForm-x86_64.AppImage WaveForm-x86_64-windows.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/WaveForm-x86_64.AppImage \
+            dist/WaveForm-x86_64-windows.exe \
+            dist/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "WaveForm ${GITHUB_REF_NAME}" \
+            --generate-notes

@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime recordings and local user presets
+/recordings/
+/presets/
+*.wav
+
+# Packaging build outputs
+/AppDir/
+*.AppImage
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

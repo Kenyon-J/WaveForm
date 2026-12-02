@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WaveForm
+GenericName=Engine & Exhaust Acoustic Simulator
+Comment=Real-time 0D thermodynamic and 1D acoustic waveguide engine and exhaust simulator
+Exec=waveform
+Icon=waveform
+Terminal=false
+Categories=AudioVideo;Audio;Science;Engineering;
+StartupNotify=true
+Keywords=engine;exhaust;audio;waveguide;simulator;dsp;dyno;

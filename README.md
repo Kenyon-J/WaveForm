@@ -1,0 +1,135 @@
+# WaveForm
+
+**Real-time 0D thermodynamic and 1D acoustic waveguide multi-architecture engine & exhaust simulator written in Rust.**
+
+WaveForm synthesises internal-combustion engine and exhaust acoustics directly from first-principles physics — no audio samples or looping wavetables. Each cylinder solves crank-angle thermodynamics, unsteady port gas-column momentum, and bidirectional 1D intake and exhaust pressure waves at ≥96 kHz oversampling on a lock-free, zero-allocation audio thread.
+
+---
+
+## Features
+
+* **23 Factory Engines + Custom Engine Builder:**
+  * **Bikes & Rotaries:** 250cc 2-Stroke GP, Ducati L-Twin, Mazda 13B Rotary
+  * **Inline:** GR Yaris I3, S2000 I4, VW TDI PD I4, Audi I5, BMW B58 I6, BMW M57 Diesel I6, Cummins 6BT I6
+  * **V6 & Boxer:** Subaru EJ257, 60° Even-Fire V6, 90° Odd-Fire V6, Nissan VQ37VHR, Porsche Boxer-6
+  * **V8, V10 & V12:** Cross-Plane V8, BMW S65 V8, AMG M177 V8, Flat-Plane V8, Scania DC16 V8, Detroit 8V71 2-Stroke Diesel, Lexus LFA V10, Ferrari V12
+  * **Custom Builder:** Configure 1–12 cylinders (or 1–4 rotors), 4-stroke / 2-stroke / diesel / rotary cycles, bank angles, firing orders, bore/stroke, redlines up to 19,000 RPM, and blueprints (including 4-Rotor and 3.0L F1 V10).
+* **1D Acoustic Waveguide Exhaust & Intake:**
+  * Bidirectional 1D intake runners and exhaust primaries with emergent scavenging and backpressure feedback into cylinder volumetric efficiency.
+  * Equal-Length / Unequal-Length headers, X-Pipe / H-Pipe / Dual / Single-Collector routing, Straight-Pipe / Sport / Touring / Valved silencers, Stainless / Titanium / Cast Iron pipe materials, catalytic converter, Helmholtz resonator, and external screamer pipe.
+  * Naturally aspirated, turbocharged (spool, BOV, anti-lag), and supercharged induction, ITB vs plenum intake, straight-cut gearbox whine, and diesel Jake brake.
+* **Acoustic Tuning Advisor:**
+  * Computes ideal intake runner length, exhaust primary length, and X/H-pipe crossover location from live acoustic wave speeds for any target RPM, with one-click apply.
+* **Motorsport Instrumentation & NVH Suite:**
+  * Triggered Oscilloscope, Logarithmic FFT Spectrum (with real `.wav` Welch spectral overlay for A/B matching), Time-Frequency Waterfall Spectrogram, Campbell Order-Tracking Waterfall, Live `P–θ` / `P–V` Cylinder Indicator Diagram, and Chassis Dyno (`Nm / hp`, `lb-ft / hp`, `Nm / kW` with Dynojet-style `SF 0 / SF 3 / SF 5` smoothing).
+* **Studio & Recording Tools:**
+  * One-click 16-bit stereo PCM `.wav` recording, human-readable `.wfpreset` save/load, instant A/B Hardware Snapshot Compare, automated Dyno Pull, 6-Speed Pull, Doppler Fly-By pass, and per-cylinder fault injection.
+
+---
+
+## Download Prebuilt Binaries
+
+Prebuilt binaries for **Windows (`.exe`)** and **Linux (`.AppImage`)** are published on the [GitHub Releases](../../releases) page:
+
+* **Windows:** Download `WaveForm-x86_64-windows.exe` and double-click to run.
+* **Linux:** Download `WaveForm-x86_64.AppImage`, make it executable (`chmod +x WaveForm-x86_64.AppImage`), and run it.
+
+> **Where are presets and recordings saved?**
+> * When running a standalone `.exe` or `.AppImage`, presets and `.wav` recordings are stored in your user data directory:
+>   * **Linux:** `~/.local/share/waveform/{presets,recordings}` (or `$XDG_DATA_HOME/waveform/`)
+>   * **Windows:** `%APPDATA%\WaveForm\{presets,recordings}`
+> * When running from a local source checkout via `cargo run --release`, they are saved to `./presets/` and `./recordings/` inside the repository folder.
+
+---
+
+## Building from Source
+
+> [!IMPORTANT]
+> Always run WaveForm with `--release`. Real-time ≥96 kHz waveguide synthesis requires release optimisations to avoid audio buffer underruns.
+
+### Prerequisites
+
+* [Rust toolchain](https://rustup.rs/) (stable, edition 2021)
+* **Linux system libraries** (ALSA audio + X11/Wayland/OpenGL headers for `cpal` and `eframe`):
+  * **Ubuntu / Debian:**
+    ```bash
+    sudo apt-get update && sudo apt-get install -y \
+      pkg-config libasound2-dev libxcb-render0-dev libxcb-shape0-dev \
+      libxcb-xfixes0-dev libxkbcommon-dev libgtk-3-dev libgl1-mesa-dev
+    ```
+  * **Fedora:**
+    ```bash
+    sudo dnf install -y pkg-config alsa-lib-devel libxcb-devel libxkbcommon-devel gtk3-devel mesa-libGL-devel
+    ```
+  * **Arch Linux:**
+    ```bash
+    sudo pacman -S --needed pkgconf alsa-lib libxcb libxkbcommon gtk3 mesa
+    ```
+* **Windows / macOS:** Standard Rust toolchain (with MSVC Build Tools on Windows or Xcode Command Line Tools on macOS) builds out of the box.
+
+### Run
+
+```bash
+git clone <your-repo-url>
+cd WaveForm
+cargo run --release
+```
+
+---
+
+## Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `1` – `4` | Switch tabs (`Engine`, `Exhaust`, `Custom`, `Studio`) |
+| `Space` | Hold for momentary Wide-Open Throttle (WOT) blip |
+| `↑` / `↓` | Increase / decrease throttle pedal by 5% |
+| `Esc` | Cut throttle to 0% |
+| `I` | Hold starter motor to crank engine |
+| `K` | Toggle ignition key on / off |
+| `L` | Toggle Launch Control |
+| `J` | Toggle Jake Brake (diesel engines) |
+| `P` | Trigger automated Chassis Dyno Pull |
+| `F` | Trigger Doppler Fly-By pass |
+| `U` / `D` | Upshift / Downshift (in 6-Speed Pull mode) |
+| `R` | Start / stop 16-bit stereo `.wav` recording |
+| `Tab` | Instant A/B Hardware Snapshot toggle |
+
+---
+
+## Architecture Overview
+
+```text
+src/
+├── main.rs            # Entry point launching the native eframe desktop UI
+├── lib.rs             # Crate root exposing engine, waveguide, audio, presets, and ui
+├── engine/            # 0D Wiebe cylinder thermodynamics, crank kinematics, intake runners, tuning advisor
+├── waveguide/         # 1D acoustic exhaust waveguides, junctions, silencers, turbo/supercharger & acoustics
+├── audio/             # Lock-free rtrb DSP thread, >=96 kHz oversampling, cpal output, telemetry bridge
+├── presets.rs         # Streaming 16-bit PCM .wav writer, .wfpreset persistence, Welch FFT reference loader
+└── ui/                # Motorsport dark egui cockpit, tabs, oscilloscope, FFT, waterfall, Campbell, P-V, dyno
+```
+
+### Development Checks
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --release
+```
+
+To run the full signal-chain acoustic diagnostic suite:
+
+```bash
+cargo test --release -- --ignored --nocapture
+```
+
+---
+
+## Disclaimer
+
+All manufacturer, engine, and vehicle names referenced in presets and benchmarks are trademarks of their respective owners and are used solely for educational, acoustic, and mechanical engineering reference. WaveForm is an independent project and is not affiliated with or endorsed by any manufacturer.
+
+## Licence
+
+Licensed under the [MIT License](LICENSE) — free to use, modify, and distribute with credit to **Joshua Kenyon**.

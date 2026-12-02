@@ -1,0 +1,22 @@
+[package]
+name = "waveform"
+version = "0.1.0"
+edition = "2021"
+authors = ["Joshua Kenyon"]
+license = "MIT"
+readme = "README.md"
+description = "Real-time 0D thermodynamic & 1D acoustic waveguide multi-architecture engine and exhaust simulator"
+keywords = ["audio", "dsp", "simulation", "engine", "acoustics"]
+categories = ["multimedia::audio", "simulation"]
+
+[dependencies]
+cpal = "0.15"
+rtrb = "0.3"
+eframe = "0.30"
+rustfft = "6.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
