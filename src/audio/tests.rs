@@ -1779,3 +1779,95 @@ fn tri_y_cam_jpipe_waveguide_vis_and_sim_bridge_work_end_to_end() {
         ind.trapped_ve_pct
     );
 }
+
+#[test]
+fn soft_clip_is_linear_below_the_mic_limiter_ceiling() {
+    for i in -86..=86 {
+        let x = i as f32 / 100.0;
+        assert!(
+            (soft_clip_limiter(x) - x).abs() < 1e-4,
+            "{x} -> {}",
+            soft_clip_limiter(x)
+        );
+    }
+    let mut prev = 0.86;
+    for i in 87..400 {
+        let y = soft_clip_limiter(i as f32 / 100.0);
+        assert!(y >= prev && y <= 0.98);
+        prev = y;
+    }
+}
+
+#[test]
+fn decimator_is_flat_to_16_khz_and_rejects_aliases_at_44_1_and_48_khz() {
+    let gain_db = |out_sr: f64, f: f64| {
+        let os = compute_oversample_factor(out_sr as u32);
+        let mut fir = DecimationFir::new(os);
+        let w = std::f64::consts::TAU * f / (out_sr * os as f64);
+        let (mut sum_sq, mut count) = (0.0f64, 0.0f64);
+        for n in 0..6_000 {
+            fir.push((w * n as f64).sin() as f32);
+            if n >= 500 {
+                sum_sq += (fir.evaluate() as f64).powi(2);
+                count += 1.0;
+            }
+        }
+        10.0 * (2.0 * sum_sq / count).log10()
+    };
+    for sr in [44_100.0, 48_000.0] {
+        assert!(
+            gain_db(sr, 16_000.0) > -0.5,
+            "{sr}: {}",
+            gain_db(sr, 16_000.0)
+        );
+        let alias = gain_db(sr, sr - 18_000.0);
+        assert!(alias < -60.0, "{sr}: alias {alias} dB");
+    }
+}
+
+#[test]
+fn flyby_audio_pitch_matches_exact_doppler_and_telemetry() {
+    let sr = 48_000.0f32;
+    for (x_probe, approaching) in [(-55.0f32, true), (55.0, false)] {
+        let (v, span) = (60.0f32, 79.2f32);
+        let mut fb = FlybyProcessor::new(sr);
+        fb.trigger_auto_pass(v);
+        let n_probe = ((x_probe + span) / v * sr) as usize;
+        let half = 2_400;
+        let (mut crossings, mut prev) = (Vec::new(), 0.0f32);
+        let mut ratio_sum = 0.0f64;
+        for n in 0..n_probe + half {
+            let x = (std::f64::consts::TAU * 1_000.0 * n as f64 / sr as f64).sin() as f32;
+            let (l, r, _) = fb.process(x, x, false, v, 5_000.0, 7_000.0, v);
+            let y = l + r;
+            if n >= n_probe - half {
+                ratio_sum += fb.doppler_ratio() as f64;
+                if prev < 0.0 && y >= 0.0 {
+                    crossings.push(n as f64 - (y / (y - prev)) as f64);
+                }
+            }
+            prev = y;
+        }
+        let periods = (crossings.len() - 1) as f64;
+        let hz = periods * sr as f64 / (crossings[crossings.len() - 1] - crossings[0]);
+        let shown = 1_000.0 * ratio_sum / (2 * half) as f64;
+        let cents = 1_200.0 * (hz / shown).log2();
+        assert!(
+            cents.abs() < 4.0,
+            "heard {hz:.1} Hz, telemetry {shown:.1} Hz"
+        );
+        assert_eq!(hz > 1_000.0, approaching);
+    }
+}
+
+#[test]
+fn flyby_stays_finite_for_absurd_telemetry_speeds() {
+    for speed in [340.0f32, 343.0, 5_000.0, f32::INFINITY] {
+        let mut fb = FlybyProcessor::new(48_000.0);
+        for n in 0..24_000 {
+            let x = (n as f32 * 0.05).sin();
+            let (l, r, _) = fb.process(x, x, true, speed, 5_000.0, 7_000.0, 80.0);
+            assert!(l.is_finite() && r.is_finite(), "speed {speed}, sample {n}");
+        }
+    }
+}

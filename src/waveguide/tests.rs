@@ -417,3 +417,134 @@ fn j_pipe_resonator_attenuates_quarter_wave_frequency() {
     let ratio = (energy_on / energy_off).sqrt();
     assert!(ratio < 0.48);
 }
+
+/// Returns (steepest rise, steepest fall) of a 0.6 ms raised-cosine pulse after one pipe.
+fn pulse_slopes_per_ms(fs: f32, length_m: f32, steepen_gain: f32) -> (f32, f32) {
+    let mut p = WaveguidePipe::new(length_m, 50.0, fs, 525.0, 0.98, 16_000.0, steepen_gain, 0.0);
+    let mut rng = FastRng::new(1);
+    let width = 0.0006 * fs;
+    let (mut rise, mut fall, mut prev) = (0.0f32, 0.0f32, 0.0f32);
+    for n in 0..(0.012 * fs) as usize {
+        let u = n as f32 / width;
+        let x = if u < 1.0 {
+            0.5 * (1.0 - (std::f32::consts::TAU * u).cos())
+        } else {
+            0.0
+        };
+        let y = p.read_fwd();
+        rise = rise.max(y - prev);
+        fall = fall.max(prev - y);
+        prev = y;
+        p.push_and_advance(x, 0.0, 0.0, 1.0, &mut rng);
+    }
+    (rise * fs / 1000.0, fall * fs / 1000.0)
+}
+
+#[test]
+fn shock_steepening_sharpens_pulse_fronts_and_grows_with_length() {
+    let front_ratio = |fs, len, gain| {
+        let (rise, fall) = pulse_slopes_per_ms(fs, len, gain);
+        rise / fall
+    };
+    assert!((front_ratio(96_000.0, 0.5, 0.0) - 1.0).abs() < 0.01);
+    let short = front_ratio(96_000.0, 0.25, 0.8);
+    let long = front_ratio(96_000.0, 0.5, 0.8);
+    assert!(short > 1.02, "short pipe front ratio {short}");
+    assert!(long > short + 0.02, "long {long} vs short {short}");
+    let long_192k = front_ratio(192_000.0, 0.5, 0.8);
+    assert!((long_192k - long).abs() < 0.04, "{long_192k} vs {long}");
+}
+
+#[test]
+fn divided_volute_never_creates_energy() {
+    let (sec, mid) = ([1.0f32, 1.0], 1.0f32);
+    for (s0, s1, m) in [
+        (1.0, 0.0, 0.0),
+        (1.0, 1.0, 0.0),
+        (1.0, 1.0, -1.0),
+        (0.0, 0.0, 1.0),
+        (1.0, -1.0, 0.5),
+    ] {
+        let (r, halves) = pipe::scatter_divided_volute(sec, mid, [s0, s1], m);
+        let out = pipe::merge_volute_halves(halves);
+        let e_in = acoustic_power([sec[0], sec[1], mid], [s0, s1, m]);
+        let e_out = acoustic_power([sec[0], sec[1], mid], [r[0], r[1], out]);
+        assert!(e_out <= e_in * 1.0001, "{e_out} > {e_in} for {s0},{s1},{m}");
+    }
+}
+
+/// Energy radiated by one exhaust pulse, with 0.78 reflection at the closed exhaust valves.
+fn radiated_pulse_energy(mode: EngineMode, muffler: MufflerType) -> f64 {
+    let mut wg = ExhaustWaveguide::new(96_000.0);
+    let cfg = ExhaustConfig {
+        muffler,
+        cat_enabled: false,
+        intake_plenum_enabled: false,
+        ..ExhaustConfig::preset_for_engine(mode)
+    };
+    wg.apply_config(cfg, 525.0, 0.0);
+    let mut inp = silent_input(mode);
+    inp.throttle = 0.8;
+    let slots = mode.bank_cylinder_slots();
+    let mut energy = 0.0f64;
+    // Let the valve finish opening (68 ms time constant) before the pulse
+    for n in 0..72_000 {
+        let bwd = wg.read_primary_bwd_waves();
+        for i in 0..MAX_CYLINDERS {
+            inp.primary_fwd_waves[i] = if slots[i].is_some() {
+                0.78 * bwd[i]
+            } else {
+                0.0
+            };
+        }
+        if (48_000..48_020).contains(&n) {
+            inp.primary_fwd_waves[0] += 0.3;
+        }
+        let (l, r) = wg.step(&inp);
+        if n >= 48_000 {
+            energy += (l * l + r * r) as f64;
+        }
+    }
+    energy
+}
+
+fn silent_input(mode: EngineMode) -> EngineStepOutput {
+    let mut inp = crate::engine::V6Engine::new(96_000.0).step(1_000.0, false);
+    inp.primary_fwd_waves = [0.0; MAX_CYLINDERS];
+    inp.collector_pops = [0.0; 2];
+    inp.intake_plenum_ac = 0.0;
+    inp.intake_snap = 0.0;
+    inp.block_impulse = 0.0;
+    inp.block_pressure_ac = 0.0;
+    inp.block_pressure_jerk = 0.0;
+    inp.piston_slap_impulse = 0.0;
+    inp.valve_seat_impulse = 0.0;
+    inp.draper_exc = 0.0;
+    inp.injector_impulse = 0.0;
+    inp.rpm = 0.0;
+    inp.bulk_flow_mps = 0.0;
+    inp.exhaust_heat = 0.5;
+    inp.boost_bar = 0.0;
+    inp.turbo_speed_norm = 0.0;
+    inp.starter_motor_env = 0.0;
+    inp.fuel_cycle = mode.spec().fuel_cycle;
+    inp.induction = mode.default_induction();
+    inp
+}
+
+#[test]
+fn open_exhaust_valve_radiates_no_more_than_a_straight_pipe() {
+    for mode in [
+        EngineMode::CrossPlaneV8,
+        EngineMode::ToyotaGrYarisI3,
+        EngineMode::Inline6B58,
+    ] {
+        let straight = radiated_pulse_energy(mode, MufflerType::StraightPipe);
+        let valved = radiated_pulse_energy(mode, MufflerType::Valved);
+        let ratio = valved / straight;
+        assert!(
+            (0.6..1.1).contains(&ratio),
+            "{mode:?}: valved/straight energy {ratio:.2}"
+        );
+    }
+}

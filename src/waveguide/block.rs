@@ -1,7 +1,7 @@
 //! First-principles structural & mechanical engine-block acoustics: Austen-Priede `d²P/dt²`
 //! impedance bank, TDC piston-skirt slap, Draper bore cavity, valve seating & drive bed.
 
-use crate::engine::{DieselInjection, FastRng, FuelCycle};
+use crate::engine::{compress_jerk, DieselInjection, FastRng, FuelCycle};
 
 use super::pipe::WaveguidePipe;
 
@@ -264,9 +264,9 @@ impl EngineBlockBody {
         // 3. Austen-Priede true bipolar structural excitation:
         //    Direct 0D cylinder pressure jerk `d²P/dt²` (Arrhenius-governed) + piston-skirt slap!
         let jerk_exc = if is_diesel {
-            (block_pressure_jerk * 0.044).clamp(-1.4, 1.4)
+            compress_jerk(block_pressure_jerk * 0.044, 0.7)
         } else if is_petrol {
-            (block_pressure_jerk * 0.008).clamp(-0.2, 0.2)
+            compress_jerk(block_pressure_jerk * 0.008, 0.14)
         } else {
             0.0
         };

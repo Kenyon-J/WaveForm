@@ -1233,3 +1233,50 @@ fn bughunt_regressions_clamp_safety_dyno_stall_f1_flare_diesel_pops_and_ls3_cyl1
         "Cloned Detroit 8V71 must preserve 26.5°/63.5° firing intervals, got {diffs:?}"
     );
 }
+
+#[test]
+fn wiebe_burn_fractions_finish_without_a_step() {
+    for f in [wiebe_xb as fn(f32) -> f32, wiebe_xb_diesel_premix] {
+        assert!(
+            (f(1.0) - f(0.9999)).abs() < 1e-4,
+            "step {}",
+            1.0 - f(0.9999)
+        );
+        assert_eq!(f(0.0), 0.0);
+    }
+}
+
+#[test]
+fn exhaust_port_reflection_is_passive_at_any_valve_opening() {
+    let z = 0.45f32;
+    for wave_gain in [1.6f32, 2.3, 3.0] {
+        for g in [0.05f32, 0.5, 2.65, 5.0] {
+            for p_drive in [-0.5f32, 0.02, 0.3, 2.0, 6.0] {
+                for p_bwd in [-0.6f32, -0.01, 0.01, 0.6] {
+                    let u_rest = exhaust_port_flow(p_drive, g, z);
+                    let u_flow = exhaust_port_flow(p_drive - wave_gain * p_bwd, g, z);
+                    let reflected = exhaust_port_wave(u_flow, u_rest, p_bwd, z)
+                        - exhaust_port_wave(u_rest, u_rest, 0.0, z);
+                    let r = reflected / p_bwd;
+                    assert!(
+                        r.abs() <= 1.001,
+                        "R={r} gain={wave_gain} g={g} p={p_drive} bwd={p_bwd}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn structural_jerk_compression_never_flat_tops() {
+    let mut prev = compress_jerk(0.0, 28.0);
+    for i in 1..400 {
+        let y = compress_jerk(i as f32 * 5.0, 28.0);
+        assert!(y > prev, "flat at {}", i as f32 * 5.0);
+        assert_eq!(compress_jerk(-(i as f32) * 5.0, 28.0), -y);
+        prev = y;
+    }
+    assert!((compress_jerk(1.0, 28.0) - 1.0).abs() < 0.01);
+    assert!(prev < 200.0);
+}

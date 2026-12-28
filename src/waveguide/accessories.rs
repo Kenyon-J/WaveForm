@@ -53,6 +53,13 @@ pub(super) struct MechanicalAccessoryUnit {
     comm_lp: f32,
 }
 
+/// Advances the freewheel phase (in fundamental cycles), wrapping every 2 cycles so the
+/// 1.5x partial completes a whole 3 cycles and never jumps.
+#[inline]
+fn advance_bendix_phase(phase: f32, step: f32) -> f32 {
+    (phase + step) % 2.0
+}
+
 impl MechanicalAccessoryUnit {
     pub(super) fn bell_svf_coeffs(freq_hz: f32, q: f32, sample_rate: f32) -> (f32, f32, f32, f32) {
         let sr = sample_rate.max(8_000.0);
@@ -236,7 +243,8 @@ impl MechanicalAccessoryUnit {
 
         // Bendix overrunning-clutch freewheel spin-down (~75 ms descending textured metallic whir!)
         if self.bendix_spin_env > 1e-4 {
-            self.bendix_phase = (self.bendix_phase + self.bendix_freq_hz * self.dt).fract();
+            self.bendix_phase =
+                advance_bendix_phase(self.bendix_phase, self.bendix_freq_hz * self.dt);
             let bp = std::f32::consts::TAU * self.bendix_phase;
             let freewheel = (0.48 * bp.sin() + 0.22 * (1.5 * bp).sin())
                 * (0.55 + 0.45 * rng.next_f32_signed())
@@ -539,5 +547,30 @@ impl CabinAcoustics {
         self.fw_lp2 = [0.0; 2];
         self.ic1 = [0.0; 2];
         self.ic2 = [0.0; 2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bendix_phase_keeps_the_1_5x_partial_continuous() {
+        let partial = |p: f32| (1.5 * std::f32::consts::TAU * p).sin();
+        let step = 0.01f32;
+        let max_step = 1.5 * std::f32::consts::TAU * step * 1.01;
+        let mut phase = 0.0f32;
+        let (mut prev, mut prev_delta) = (partial(phase), None::<f32>);
+        for _ in 0..1_000 {
+            phase = advance_bendix_phase(phase, step);
+            let y = partial(phase);
+            let delta = y - prev;
+            assert!(delta.abs() <= max_step);
+            if let Some(pd) = prev_delta {
+                assert!((delta - pd).abs() < 0.012, "slope kink at phase {phase}");
+            }
+            prev = y;
+            prev_delta = Some(delta);
+        }
     }
 }

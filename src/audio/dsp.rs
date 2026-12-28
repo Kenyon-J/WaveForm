@@ -15,13 +15,18 @@ pub fn compute_oversample_factor(output_sample_rate: u32) -> usize {
     }
 }
 
-/// Linear-phase 33-tap Blackman-windowed sinc FIR decimation filter (zero allocation).
-const FIR_TAPS: usize = 33;
-const FIR_BUF_SIZE: usize = 64;
+/// Linear-phase Blackman-windowed sinc FIR decimation filter (zero allocation).
+/// Length scales with the oversampling factor (`32 * os + 1` taps) so the transition band
+/// is equally narrow relative to the output rate at 2x, 3x and 4x.
+const FIR_TAPS_PER_FACTOR: usize = 32;
+const FIR_MAX_FACTOR: usize = 4;
+const FIR_MAX_TAPS: usize = FIR_TAPS_PER_FACTOR * FIR_MAX_FACTOR + 1;
+const FIR_BUF_SIZE: usize = 256;
 const FIR_BUF_MASK: usize = FIR_BUF_SIZE - 1;
 
 pub struct DecimationFir {
-    coeffs: [f32; FIR_TAPS],
+    coeffs: [f32; FIR_MAX_TAPS],
+    taps: usize,
     buf: [f32; FIR_BUF_SIZE],
     write_idx: usize,
     bypass: bool,
@@ -31,19 +36,21 @@ impl DecimationFir {
     pub fn new(os_factor: usize) -> Self {
         if os_factor <= 1 {
             return Self {
-                coeffs: [0.0; FIR_TAPS],
+                coeffs: [0.0; FIR_MAX_TAPS],
+                taps: 0,
                 buf: [0.0; FIR_BUF_SIZE],
                 write_idx: 0,
                 bypass: true,
             };
         }
 
-        let fc = 0.42 / (os_factor as f64);
-        let mid = (FIR_TAPS - 1) as f64 * 0.5;
-        let mut coeffs = [0.0f32; FIR_TAPS];
+        let taps = FIR_TAPS_PER_FACTOR * os_factor.min(FIR_MAX_FACTOR) + 1;
+        let fc = 0.45 / (os_factor as f64);
+        let mid = (taps - 1) as f64 * 0.5;
+        let mut coeffs = [0.0f32; FIR_MAX_TAPS];
         let mut sum = 0.0f64;
 
-        for (i, coeff) in coeffs.iter_mut().enumerate() {
+        for (i, coeff) in coeffs.iter_mut().take(taps).enumerate() {
             let n = i as f64 - mid;
             let sinc = if n.abs() < 1e-12 {
                 2.0 * fc
@@ -51,7 +58,7 @@ impl DecimationFir {
                 let x = 2.0 * std::f64::consts::PI * fc * n;
                 x.sin() / (std::f64::consts::PI * n)
             };
-            let w_arg = 2.0 * std::f64::consts::PI * (i as f64) / ((FIR_TAPS - 1) as f64);
+            let w_arg = 2.0 * std::f64::consts::PI * (i as f64) / ((taps - 1) as f64);
             let window = 0.42 - 0.5 * w_arg.cos() + 0.08 * (2.0 * w_arg).cos();
             let c = sinc * window;
             *coeff = c as f32;
@@ -65,6 +72,7 @@ impl DecimationFir {
 
         Self {
             coeffs,
+            taps,
             buf: [0.0; FIR_BUF_SIZE],
             write_idx: 0,
             bypass: false,
@@ -84,9 +92,8 @@ impl DecimationFir {
         }
         let mut acc = 0.0f32;
         let newest = self.write_idx.wrapping_sub(1);
-        for i in 0..FIR_TAPS {
-            let idx = newest.wrapping_sub(i) & FIR_BUF_MASK;
-            acc += self.buf[idx] * self.coeffs[i];
+        for (i, &c) in self.coeffs[..self.taps].iter().enumerate() {
+            acc += self.buf[newest.wrapping_sub(i) & FIR_BUF_MASK] * c;
         }
         acc
     }
@@ -132,7 +139,9 @@ impl DcBlocker {
 
 /// Physical ground-plane reflection + orthogonal 4-line Hadamard FDN acoustic space
 /// (zero allocations on audio thread, strictly passive/stable).
-const ENV_BUF_SIZE: usize = 4096;
+///
+/// Holds the longest (34.7 ms) reverb line at 192 kHz.
+const ENV_BUF_SIZE: usize = 8192;
 const ENV_BUF_MASK: usize = ENV_BUF_SIZE - 1;
 
 pub(super) struct AcousticEnvironment {
@@ -300,6 +309,9 @@ impl AcousticEnvironment {
     }
 }
 
+/// Mic limiter ceiling; the final safety clipper stays linear up to this level.
+const LIM_CEIL: f32 = 0.86;
+
 /// Two-stage stereo-linked acoustic microphone compliance + transparent peak safety limiter.
 /// Stage 1 captures tactile high-SPL exhaust punch (`4 ms / 48 ms`, 2.3:1);
 /// Stage 2 (`0.6 ms / 65 ms` ceiling @ `0.86`) keeps loud WOT pulls out of memoryless `tanh` IMD grit!
@@ -354,7 +366,6 @@ impl AcousticMicPunch {
             self.lim_release
         };
         self.peak_env += (pk - self.peak_env) * lc;
-        const LIM_CEIL: f32 = 0.86;
         let lim_gain = if self.peak_env > LIM_CEIL {
             LIM_CEIL / self.peak_env
         } else {
@@ -370,14 +381,20 @@ impl AcousticMicPunch {
 }
 
 /// Soft-clipping safety limiter ensuring output can never blow out speakers.
-/// Unity small-signal gain, smooth `tanh` saturation, strictly bounded in `[-0.98, 0.98]`.
+/// Exactly linear up to the mic limiter ceiling, then a `tanh` knee (continuous slope)
+/// that catches attack overshoots, strictly bounded in `[-0.98, 0.98]`.
 #[inline]
 pub fn soft_clip_limiter(x: f32) -> f32 {
     if !x.is_finite() {
         return 0.0;
     }
-    const CEILING: f32 = 0.96;
-    (CEILING * (x / CEILING).tanh()).clamp(-0.98, 0.98)
+    const CEILING: f32 = 0.97;
+    const RANGE: f32 = CEILING - LIM_CEIL;
+    let mag = x.abs();
+    if mag <= LIM_CEIL {
+        return x;
+    }
+    (LIM_CEIL + RANGE * ((mag - LIM_CEIL) / RANGE).tanh()).copysign(x)
 }
 
 /// Physical Roadside Fly-By / Pass-By Doppler Acoustic Engine (zero-allocation, real-time safe):
@@ -385,10 +402,13 @@ pub fn soft_clip_limiter(x: f32) -> f32 {
 ///   with 4-point Catmull-Rom cubic interpolation -> true acoustic Doppler frequency glide!
 /// - Applies spherical spreading (`1/d`), ISO atmospheric HF air absorption, front-to-rear
 ///   approach/tailpipe directivity, constant-power stereo panning, and human binaural ITD (`±0.58 ms`).
-const FLYBY_BUF_SIZE: usize = 65_536;
+///
+/// Holds 0.68 s at 192 kHz (longest retarded-time path is ~0.5 s).
+const FLYBY_BUF_SIZE: usize = 131_072;
 const FLYBY_BUF_MASK: usize = FLYBY_BUF_SIZE - 1;
 const FLYBY_C_AIR: f32 = 343.0;
 const FLYBY_Y_OBS_M: f32 = 5.5;
+const FLYBY_MAX_SPEED_MPS: f32 = 150.0;
 
 pub(super) struct FlybyProcessor {
     sample_rate: f32,
@@ -401,6 +421,9 @@ pub(super) struct FlybyProcessor {
     mix: f32,
     mix_coeff: f32,
     doppler_ratio: f32,
+    /// Smoothed source speed for the retarded-time solution (a speed step must not jump the delay).
+    v_smooth: f32,
+    v_smooth_coeff: f32,
     air_lp_l: f32,
     air_lp_r: f32,
     auto_pass_active: bool,
@@ -421,6 +444,8 @@ impl FlybyProcessor {
             mix: 0.0,
             mix_coeff: (1.0 - (-1.0 / (0.045 * sr)).exp()).clamp(1e-4, 0.2),
             doppler_ratio: 1.0,
+            v_smooth: 0.0,
+            v_smooth_coeff: 1.0 - (-1.0 / (0.30 * sr)).exp(),
             air_lp_l: 0.0,
             air_lp_r: 0.0,
             auto_pass_active: false,
@@ -436,6 +461,7 @@ impl FlybyProcessor {
     pub(super) fn trigger_auto_pass(&mut self, v_top_mps: f32) {
         self.half_span_m = Self::span_for_v_top(v_top_mps);
         self.x_m = -self.half_span_m;
+        self.v_smooth = 0.0;
         self.auto_pass_active = true;
         // Start fully wet at `edge_env = 0` so there is zero dry close-mic thump on launch!
         self.mix = 1.0;
@@ -514,6 +540,7 @@ impl FlybyProcessor {
         if loop_enabled && !self.prev_loop_enabled && !self.auto_pass_active {
             self.half_span_m = target_span;
             self.x_m = -self.half_span_m;
+            self.v_smooth = 0.0;
         }
         self.prev_loop_enabled = loop_enabled;
 
@@ -526,7 +553,8 @@ impl FlybyProcessor {
             // In Gear Pull / Auto Pass, integrate true Newtonian road speed;
             // in Neutral/Dyno (speed == 0), derive a vivid trackside pass speed from RPM!
             let v_mps = if live_speed_mps > 4.5 {
-                live_speed_mps
+                // External telemetry is unchecked: stay well below Mach 1 so `tau` has a solution
+                live_speed_mps.min(FLYBY_MAX_SPEED_MPS)
             } else {
                 let rpm_frac = (rpm / redline_rpm.max(1000.0)).clamp(0.18, 1.0);
                 (rpm_frac * v_top_mps * 0.68).clamp(16.0, 75.0)
@@ -547,13 +575,26 @@ impl FlybyProcessor {
                 }
             }
 
-            let d = (self.x_m * self.x_m + FLYBY_Y_OBS_M * FLYBY_Y_OBS_M).sqrt();
-            let sin_theta = (self.x_m / d).clamp(-1.0, 1.0);
-            let v_r = v_mps * sin_theta;
+            if self.v_smooth <= 0.0 {
+                self.v_smooth = v_mps;
+            } else {
+                self.v_smooth += (v_mps - self.v_smooth) * self.v_smooth_coeff;
+            }
+
+            // Exact retarded time: the sound heard now left the car `tau` seconds ago, when it
+            // was at `x_e = x - v tau`, with `|(x_e, y)| = c tau`. Solve that quadratic for `tau`.
+            let (x, v) = (self.x_m, self.v_smooth);
+            let c2_v2 = FLYBY_C_AIR * FLYBY_C_AIR - v * v;
+            let r2 = x * x + FLYBY_Y_OBS_M * FLYBY_Y_OBS_M;
+            let tau = ((x * x * v * v + c2_v2 * r2).sqrt() - x * v) / c2_v2;
+            let x_e = x - v * tau;
+            let d = FLYBY_C_AIR * tau;
+            let sin_theta = (x_e / d).clamp(-1.0, 1.0);
+            let v_r = v * sin_theta;
             self.doppler_ratio = (FLYBY_C_AIR / (FLYBY_C_AIR + v_r).max(60.0)).clamp(0.55, 1.65);
 
             // Retarded-time delay + human binaural Interaural Time Difference (±0.58 ms)
-            let tau_center = (d / FLYBY_C_AIR) * self.sample_rate;
+            let tau_center = tau * self.sample_rate;
             let itd_samples = 0.00058 * self.sample_rate * sin_theta;
             let del_l = Self::read_cubic(&self.buf_l, w, tau_center + 0.5 * itd_samples);
             let del_r = Self::read_cubic(&self.buf_r, w, tau_center - 0.5 * itd_samples);
@@ -561,7 +602,7 @@ impl FlybyProcessor {
 
             // Distance spreading + atmospheric HF absorption + front/rear tailpipe directivity
             let dist_gain = (FLYBY_Y_OBS_M / d).powf(0.84).clamp(0.04, 1.0);
-            let rear_dir = 0.5 + 0.5 * (self.x_m / 11.0).tanh();
+            let rear_dir = 0.5 + 0.5 * (x_e / 11.0).tanh();
             let dir_gain = 0.80 + 0.36 * rear_dir;
 
             // Smooth raised-cosine fade at track endpoints for click-free loop wrap / pass finish
@@ -616,5 +657,17 @@ impl FlybyProcessor {
         self.auto_pass_active = false;
         self.mix = 0.0;
         self.doppler_ratio = 1.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dyno_bay_reverb_delays_stay_distinct_at_192_khz() {
+        let env = AcousticEnvironment::new(192_000.0, EnvironmentPreset::DynoBay);
+        let want = [11.3f32, 17.9, 25.1, 34.7].map(|ms| (ms * 192.0).round() as usize);
+        assert_eq!(env.fdn_delays, want);
     }
 }

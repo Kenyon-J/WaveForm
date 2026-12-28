@@ -39,6 +39,25 @@ pub(super) fn exhaust_cam_discharge(
     open_flank * close_smooth
 }
 
+/// Volume flow through the exhaust valve orifice in series with the pipe impedance `z_pipe`:
+/// solves `u^2 / g^2 + z u = |dp|` and returns `u` with the sign of `dp`.
+#[inline]
+pub(super) fn exhaust_port_flow(dp: f32, g_valve: f32, z_pipe: f32) -> f32 {
+    let gv2 = g_valve * g_valve;
+    let b = gv2 * z_pipe;
+    let disc = (b * b + 4.0 * gv2 * dp.abs()).sqrt();
+    dp.signum() * (2.0 * gv2 * dp.abs()) / (b + disc).max(1e-7)
+}
+
+/// Pressure wave (bar) launched into the primary: outflow (`u_rest`, the port flow with no
+/// returning wave) plus the reflection of `p_bwd_bar`, whose effect on the flow is `u_flow - u_rest`.
+#[inline]
+pub(super) fn exhaust_port_wave(u_flow: f32, u_rest: f32, p_bwd_bar: f32, z_pipe: f32) -> f32 {
+    let limit = p_bwd_bar.abs();
+    let reflected = (0.78 * p_bwd_bar + z_pipe * (u_flow - u_rest)).clamp(-limit, limit);
+    z_pipe * u_rest + reflected
+}
+
 /// Wankel peripheral exhaust port discharge profile:
 /// Unlike a poppet valve lifting off a seat with zero initial slope (`open_r^2`), a flat apex
 /// seal sweeps straight across a rectangular peripheral housing port, creating an immediate
@@ -98,6 +117,13 @@ pub(super) fn crank_slider_volume(
     ((vc + y as f32).max(0.04), dy_drad as f32)
 }
 
+/// Compresses the structural jerk excitation `d²P/dt²`: linear below `knee`, logarithmic above.
+/// Unlike a hard clamp it keeps the waveform's shape at high RPM instead of squaring it off.
+#[inline]
+pub(crate) fn compress_jerk(x: f32, knee: f32) -> f32 {
+    knee * (x / knee).asinh()
+}
+
 #[inline]
 pub(super) fn wiebe_xb(u: f32) -> f32 {
     if u <= 0.0 {
@@ -105,7 +131,9 @@ pub(super) fn wiebe_xb(u: f32) -> f32 {
     } else if u >= 1.0 {
         1.0
     } else {
-        1.0 - (-5.0 * u * u * u).exp()
+        // Normalised so the burn reaches exactly 1.0 at `u = 1` (no residual energy step)
+        const NORM: f32 = 1.006_783_7; // 1 / (1 - e^-5)
+        NORM * (1.0 - (-5.0 * u * u * u).exp())
     }
 }
 
@@ -117,7 +145,8 @@ pub(super) fn wiebe_xb_diesel_premix(u: f32) -> f32 {
     } else if u >= 1.0 {
         1.0
     } else {
-        1.0 - (-6.0 * u * u.sqrt()).exp()
+        const NORM: f32 = 1.002_484_9; // 1 / (1 - e^-6)
+        NORM * (1.0 - (-6.0 * u * u.sqrt()).exp())
     }
 }
 

@@ -34,6 +34,8 @@ pub(super) struct ForcedInductionAcoustics {
     bov_flutter_phase: f32,
     /// Slowly wandering pink-noise turbulence state (~35 Hz) adding organic aero jitter.
     jitter_lp: f32,
+    jitter_alpha: f32,
+    jitter_makeup: f32,
     /// Sweeping compressor inducer/diffuser broadband air-suction SVF bandpass.
     ind_ic1: f32,
     ind_ic2: f32,
@@ -77,6 +79,7 @@ impl ForcedInductionAcoustics {
             MechanicalAccessoryUnit::bell_svf_coeffs(1_480.0, 2.1, sr);
         let (sc_k1, sc_a11, sc_a21, sc_a31) =
             MechanicalAccessoryUnit::bell_svf_coeffs(3_100.0, 2.5, sr);
+        let jitter_alpha = WaveguidePipe::cutoff_to_alpha(35.0, sr);
         Self {
             sample_rate: sr,
             dt: 1.0 / sr,
@@ -85,6 +88,8 @@ impl ForcedInductionAcoustics {
             sc_phase: 0.0,
             bov_flutter_phase: 0.0,
             jitter_lp: 0.0,
+            jitter_alpha,
+            jitter_makeup: WaveguidePipe::noise_makeup(jitter_alpha, 1),
             ind_ic1: 0.0,
             ind_ic2: 0.0,
             sizzle_ic1: 0.0,
@@ -306,8 +311,8 @@ impl ForcedInductionAcoustics {
         rng: &mut FastRng,
     ) -> f32 {
         // Slowly wandering ~35 Hz aerodynamic turbulence jitter (keeps turbo pitch & air alive)
-        let jit_alpha = WaveguidePipe::cutoff_to_alpha(35.0, self.sample_rate);
-        self.jitter_lp += jit_alpha * (rng.next_f32_signed() - self.jitter_lp);
+        self.jitter_lp +=
+            self.jitter_alpha * (rng.next_f32_signed() * self.jitter_makeup - self.jitter_lp);
 
         match induction {
             InductionType::NaturallyAspirated => 0.0,
@@ -648,5 +653,37 @@ impl ForcedInductionAcoustics {
         self.ex_owl_ic2 = 0.0;
         self.prev_vgt_pos = 0.20;
         self.vgt_owl_env = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turbo_pitch_jitter_has_audible_calibrated_depth() {
+        for sr in [96_000.0f32, 132_300.0] {
+            let mut fi = ForcedInductionAcoustics::new(sr);
+            let mut rng = FastRng::new(7);
+            let (mut sum_sq, n) = (0.0f64, 400_000);
+            for _ in 0..n {
+                fi.step_intake_sound(
+                    InductionType::SingleTurbo,
+                    IntakeType::ConeFilter,
+                    FuelCycle::Petrol,
+                    2_000,
+                    4_000.0,
+                    1.0,
+                    1.0,
+                    0.8,
+                    0.5,
+                    0.0,
+                    &mut rng,
+                );
+                sum_sq += (fi.jitter_lp as f64).powi(2);
+            }
+            let rms = (sum_sq / n as f64).sqrt();
+            assert!((0.4..0.75).contains(&rms), "jitter rms {rms} at {sr} Hz");
+        }
     }
 }

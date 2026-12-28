@@ -26,10 +26,12 @@ pub use types::{
 
 use std::f64::consts::PI;
 
+pub(crate) use cylinder::compress_jerk;
+
 use cylinder::{
-    crank_slider_volume, exhaust_cam_discharge, intake_cam_lift, jake_brake_valve_lift,
-    rotary_port_discharge, wiebe_xb, wiebe_xb_diesel_premix, CollectorAfterfire, IntakeRunnerPipe,
-    ThermoCylinder,
+    crank_slider_volume, exhaust_cam_discharge, exhaust_port_flow, exhaust_port_wave,
+    intake_cam_lift, jake_brake_valve_lift, rotary_port_discharge, wiebe_xb,
+    wiebe_xb_diesel_premix, CollectorAfterfire, IntakeRunnerPipe, ThermoCylinder,
 };
 use types::{DynoPullPhase, ShiftState, StarterState, CYLINDER_VE_BIAS, GAMMA};
 
@@ -2361,11 +2363,10 @@ impl V6Engine {
                 // Real exhaust-port boundary: steady DC backpressure + returning 1D collector
                 // rarefaction/compression wave (`p_bwd_bar`) + exiting gas-column inertia suction!
                 let ex_wave_gain = 1.6 + 1.4 * self.throttle;
-                let p_thevenin = (P_ATM + p_backpressure_bar + ex_wave_gain * p_bwd_bar
-                    - (0.08 + 0.10 * self.throttle) * cyl.u_ex_slug.max(0.0))
-                .clamp(0.18, 4.8);
+                let p_steady = P_ATM + p_backpressure_bar
+                    - (0.08 + 0.10 * self.throttle) * cyl.u_ex_slug.max(0.0);
+                let p_thevenin = (p_steady + ex_wave_gain * p_bwd_bar).clamp(0.18, 4.8);
                 let dp_th = p_c - p_thevenin;
-                let sign = dp_th.signum();
                 let d_abs = dp_th.abs();
 
                 let g_ex_eff = if is_rotary {
@@ -2377,11 +2378,7 @@ impl V6Engine {
                     G_EX_MAX
                 };
                 let g_v = g_ex_eff * l_ex;
-                let gv2 = g_v * g_v;
-                let b = gv2 * Z_PIPE;
-                let disc = (b * b + 4.0 * gv2 * d_abs).sqrt();
-                let u_mag = (2.0 * gv2 * d_abs) / (b + disc).max(1e-7);
-                let u_flow = sign * u_mag;
+                let u_flow = exhaust_port_flow(dp_th, g_v, Z_PIPE);
                 cyl.u_ex_slug += (u_flow - cyl.u_ex_slug) * a_ex_slug;
                 let slug_blend = 0.14 + 0.20 * self.throttle;
                 let u_thermo = (1.0 - slug_blend) * u_flow + slug_blend * cyl.u_ex_slug;
@@ -2411,8 +2408,10 @@ impl V6Engine {
                     cyl.fresh_air = (cyl.fresh_air + plug_stuff).clamp(0.0, 2.2);
                 }
 
-                // Strictly passive Thévenin valve-to-waveguide boundary (`|R| = 0.78 <= 1.0`)
-                let p_wave_bar = 0.78 * p_bwd_bar + Z_PIPE * u_flow;
+                // Passive valve-to-waveguide boundary: `ex_wave_gain` strengthens scavenging, but the
+                // reflected wave can never be larger than the returning wave that caused it.
+                let u_rest = exhaust_port_flow(p_c - p_steady, g_v, Z_PIPE);
+                let p_wave_bar = exhaust_port_wave(u_flow, u_rest, p_bwd_bar, Z_PIPE);
                 // Supersonic valve-curtain blowdown jet turbulence (Mach-1 shear noise ONLY
                 // during supercritical blowdown pulses -> authentic fiery exhaust roar under load
                 // & 45-bar TDC Jake Brake blasts, with zero blowing-gasket hiss at diesel idle!)
@@ -2490,7 +2489,7 @@ impl V6Engine {
                 1.0
             };
             block_pressure_ac_sum += dp_signed.clamp(-18.0, 24.0) * cyl_block_w;
-            block_pressure_jerk_sum += d2p_jerk.clamp(-24.0, 28.0) * cyl_block_w * cold_iron_tx;
+            block_pressure_jerk_sum += compress_jerk(d2p_jerk, 10.0) * cyl_block_w * cold_iron_tx;
 
             // In-cylinder Draper (1,0) gas cavity excitation during rapid premixed combustion
             if cyl.burn_active && cyl.diesel_delay_rem_deg <= 0.0 {

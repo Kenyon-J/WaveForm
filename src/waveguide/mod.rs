@@ -29,8 +29,8 @@ use block::EngineBlockBody;
 use forced_induction::ForcedInductionAcoustics;
 use intake::IntakeWaveguide;
 use pipe::{
-    passive_soft_ceiling, AllPassDispersion, JunctionTurbulence, ShellResonatorBank,
-    TailpipeJetNoise,
+    merge_volute_halves, passive_soft_ceiling, scatter_divided_volute, AllPassDispersion,
+    JunctionTurbulence, ShellResonatorBank, TailpipeJetNoise,
 };
 
 /// Runtime adjustable parameters for the 1D waveguide exhaust system.
@@ -1395,25 +1395,20 @@ impl ExhaustWaveguide {
                 // Each scroll scatters against its own isolated half-volute (`0.5 * A_mid`) so
                 // Scroll 0's blowdown pulse reflects back into Scroll 0 (1-2-3) with minimal 8%
                 // tongue bleed into Scroll 1 (4-5-6), preserving crisp 240° pulse separation!
-                let half_mid_a = self.midpipes[0].area() * 0.5;
-                let out0 = scatter_n(
-                    [self.secondaries[0].area(), half_mid_a],
-                    [sec_fwd[0], mid_bwd[0] * 0.5],
+                let (reflected, halves) = scatter_divided_volute(
+                    [self.secondaries[0].area(), self.secondaries[1].area()],
+                    self.midpipes[0].area(),
+                    sec_fwd,
+                    mid_bwd[0],
                 );
-                let out1 = scatter_n(
-                    [self.secondaries[1].area(), half_mid_a],
-                    [sec_fwd[1], mid_bwd[0] * 0.5],
-                );
-                // 92% isolated scroll reflection + 8% tongue cross-coupling (strictly passive!)
-                sec_in_bwd[0] = 0.92 * out0[0] + 0.08 * out1[0];
-                sec_in_bwd[1] = 0.92 * out1[0] + 0.08 * out0[0];
-                let d0 = self
-                    .forced_induction
-                    .filter_exhaust_turbine(0, input.induction, out0[1]);
-                let d1 = self
-                    .forced_induction
-                    .filter_exhaust_turbine(1, input.induction, out1[1]);
-                let volute_sum = 0.68 * (d0 + d1);
+                sec_in_bwd = reflected;
+                let d0 =
+                    self.forced_induction
+                        .filter_exhaust_turbine(0, input.induction, halves[0]);
+                let d1 =
+                    self.forced_induction
+                        .filter_exhaust_turbine(1, input.induction, halves[1]);
+                let volute_sum = merge_volute_halves([d0, d1]);
                 let u_merge = volute_sum - mid_bwd[0];
                 let t_merge = self.xover_turb[0].step(u_merge, flow_norm, 0.068, &mut self.rng);
                 mid_in_fwd[0] = volute_sum + t_merge + ex_turbo_whistle;
@@ -1523,6 +1518,21 @@ impl ExhaustWaveguide {
         let mut j_in_fwd = [0.0f32; 2];
         let mut j_in_bwd = [0.0f32; 2];
 
+        // Butterfly bypass: power-complementary split (`canister² + bypass² = 1`) of every wave
+        // between the muffler canister and the direct midpipe -> tailpipe path.
+        let valved_bypass = if self.config.muffler == MufflerType::Valved
+            && input.fuel_cycle != FuelCycle::TwoStroke
+        {
+            self.exhaust_valve_open
+        } else {
+            0.0
+        };
+        let (bypass_w, canister_w) = if valved_bypass > 1e-4 {
+            (valved_bypass * std::f32::consts::FRAC_PI_2).sin_cos()
+        } else {
+            (0.0, 1.0)
+        };
+
         for bank in 0..2 {
             let j_area_eff = self.j_stubs[bank].area() * self.resonator_mix;
             let p_out = scatter_n(
@@ -1531,16 +1541,20 @@ impl ExhaustWaveguide {
                     self.muffler_a[bank].area(),
                     j_area_eff,
                 ],
-                [mid_fwd[bank], mufa_bwd[bank], j_bwd[bank]],
+                [
+                    canister_w * mid_fwd[bank],
+                    mufa_bwd[bank],
+                    canister_w * j_bwd[bank],
+                ],
             );
-            mid_in_bwd[bank] = p_out[0];
+            mid_in_bwd[bank] = canister_w * p_out[0];
 
             let raw_muf = passive_soft_ceiling(p_out[1], 0.12);
             self.res_hf_state[bank] += self.res_hf_alpha * (raw_muf - self.res_hf_state[bank]);
             mufa_in_fwd[bank] =
                 raw_muf + (self.res_hf_state[bank] - raw_muf) * (0.45 * self.resonator_mix);
 
-            j_in_fwd[bank] = p_out[2] * self.resonator_mix;
+            j_in_fwd[bank] = canister_w * p_out[2] * self.resonator_mix;
             j_in_bwd[bank] = 0.95 * j_fwd[bank];
         }
 
@@ -1602,38 +1616,76 @@ impl ExhaustWaveguide {
         }
 
         // 2f. Rear Muffler Chamber B -> Tailpipe(s) Scattering Junction
-        // When `MufflerType::Valved` opens (`exhaust_valve_open -> 1.0`), a real parallel butterfly
-        // bypass routes raw `mid_fwd` straight around the Touring canister into the rear tips!
+        // When `MufflerType::Valved` opens (`exhaust_valve_open -> 1.0`), the parallel butterfly
+        // bypass scatters the midpipe directly against the rear tips instead!
         let mut mufb_in_bwd = [0.0f32; 2];
         let mut tail_in_fwd = [0.0f32; 2];
-        let valved_bypass = if self.config.muffler == MufflerType::Valved && !is_two_stroke {
-            self.exhaust_valve_open
-        } else {
-            0.0
-        };
+        // Butterfly plate & bypass elbow loss
+        const BYPASS_LOSS: f32 = 0.95;
         if is_single_pipe_i4 {
+            let tip_areas = [
+                self.tailpipes[0].area() * 0.65,
+                self.tailpipes[1].area() * 0.65,
+            ];
             let out = scatter_n(
+                [self.muffler_b[0].area(), tip_areas[0], tip_areas[1]],
                 [
-                    self.muffler_b[0].area(),
-                    self.tailpipes[0].area() * 0.65,
-                    self.tailpipes[1].area() * 0.65,
+                    mufb_fwd[0],
+                    canister_w * tail_bwd[0],
+                    canister_w * tail_bwd[1],
                 ],
-                [mufb_fwd[0], tail_bwd[0], tail_bwd[1]],
             );
             mufb_in_bwd[0] = out[0];
-            mufb_in_bwd[1] = 0.0;
-            let raw_t0 = out[1] + (mid_fwd[0] * 0.88 - out[1]) * valved_bypass;
-            let raw_t1 = out[2] + (mid_fwd[0] * 0.88 - out[2]) * valved_bypass;
-            tail_in_fwd[0] = passive_soft_ceiling(raw_t0, 0.11);
-            tail_in_fwd[1] = passive_soft_ceiling(raw_t1, 0.11);
+            let mut raw_t = [canister_w * out[1], canister_w * out[2]];
+            if bypass_w > 0.0 {
+                let direct = scatter_n(
+                    [
+                        self.midpipes[0].area(),
+                        tip_areas[0],
+                        tip_areas[1],
+                        self.j_stubs[0].area() * self.resonator_mix,
+                    ],
+                    [
+                        bypass_w * mid_fwd[0],
+                        bypass_w * tail_bwd[0],
+                        bypass_w * tail_bwd[1],
+                        bypass_w * j_bwd[0],
+                    ],
+                );
+                let w = bypass_w * BYPASS_LOSS;
+                mid_in_bwd[0] += w * direct[0];
+                raw_t[0] += w * direct[1];
+                raw_t[1] += w * direct[2];
+                j_in_fwd[0] += w * direct[3] * self.resonator_mix;
+            }
+            tail_in_fwd[0] = passive_soft_ceiling(raw_t[0], 0.11);
+            tail_in_fwd[1] = passive_soft_ceiling(raw_t[1], 0.11);
         } else {
             for bank in 0..2 {
                 let out = scatter_n(
                     [self.muffler_b[bank].area(), self.tailpipes[bank].area()],
-                    [mufb_fwd[bank], tail_bwd[bank]],
+                    [mufb_fwd[bank], canister_w * tail_bwd[bank]],
                 );
                 mufb_in_bwd[bank] = out[0];
-                let raw_t = out[1] + (mid_fwd[bank] * 0.92 - out[1]) * valved_bypass;
+                let mut raw_t = canister_w * out[1];
+                if bypass_w > 0.0 {
+                    let direct = scatter_n(
+                        [
+                            self.midpipes[bank].area(),
+                            self.tailpipes[bank].area(),
+                            self.j_stubs[bank].area() * self.resonator_mix,
+                        ],
+                        [
+                            bypass_w * mid_fwd[bank],
+                            bypass_w * tail_bwd[bank],
+                            bypass_w * j_bwd[bank],
+                        ],
+                    );
+                    let w = bypass_w * BYPASS_LOSS;
+                    mid_in_bwd[bank] += w * direct[0];
+                    raw_t += w * direct[1];
+                    j_in_fwd[bank] += w * direct[2] * self.resonator_mix;
+                }
                 tail_in_fwd[bank] = passive_soft_ceiling(raw_t, 0.11);
             }
         }

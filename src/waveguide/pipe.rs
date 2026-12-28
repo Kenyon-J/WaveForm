@@ -150,6 +150,34 @@ pub fn scatter_n<const N: usize>(areas: [f32; N], p_in: [f32; N]) -> [f32; N] {
     p_out
 }
 
+/// Divided twin-scroll volute: each scroll scatters against its own half of the downpipe.
+/// Returns the waves reflected back up each secondary and the wave each half sends downstream
+/// (merge those with [`merge_volute_halves`]).
+#[inline]
+pub(super) fn scatter_divided_volute(
+    sec_areas: [f32; 2],
+    mid_area: f32,
+    sec_fwd: [f32; 2],
+    mid_bwd: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let half = mid_area * 0.5;
+    // Splitting an area divides volume flow, not pressure: both halves see the full `mid_bwd`
+    let out0 = scatter_n([sec_areas[0], half], [sec_fwd[0], mid_bwd]);
+    let out1 = scatter_n([sec_areas[1], half], [sec_fwd[1], mid_bwd]);
+    // 92% isolated scroll reflection + 8% tongue cross-coupling
+    let reflected = [
+        0.92 * out0[0] + 0.08 * out1[0],
+        0.92 * out1[0] + 0.08 * out0[0],
+    ];
+    (reflected, [out0[1], out1[1]])
+}
+
+/// Area-weighted merge of two equal half-volutes into the full downpipe (never gains power).
+#[inline]
+pub(super) fn merge_volute_halves(halves: [f32; 2]) -> f32 {
+    0.5 * (halves[0] + halves[1])
+}
+
 #[inline]
 pub(super) fn passive_soft_ceiling(p: f32, drive: f32) -> f32 {
     if drive <= 1e-4 {
@@ -171,13 +199,18 @@ pub struct WaveguidePipe {
     pub(super) target_bwd_delay: f32,
     area: f32,
     target_area: f32,
-    steepen_env: f32,
+    /// Load scaling of the finite-amplitude wave-speed shift, refreshed each step.
+    shock_scale: f32,
     steepen_gain: f32,
+    /// Steepening shift (samples) per unit pressure and gain, per sample of pipe delay.
+    steepen_per_delay: f32,
+    max_steepen_shift: f32,
     /// 2-pole ultra-smooth turbulent eddy delay fluctuation (zero wideband FM zipper static).
     eddy_stage1: f32,
     eddy_jitter: f32,
     eddy_alpha: f32,
-    eddy_scale: f32,
+    /// RMS-calibrated drive (`eddy_scale` in samples, times the low-pass noise make-up).
+    eddy_drive_gain: f32,
     fwd_loss_state: f32,
     bwd_loss_state: f32,
     base_loss_lp_hz: f32,
@@ -213,12 +246,15 @@ impl WaveguidePipe {
             target_bwd_delay: delay,
             area,
             target_area: area,
-            steepen_env: 0.0,
+            shock_scale: 0.72,
             steepen_gain,
+            // Gains are calibrated as a shift of 1 sample at 96 kHz per 1 ms of travel
+            steepen_per_delay: 1.0 / 96.0,
+            max_steepen_shift: 2.2 * sample_rate / 96_000.0,
             eddy_stage1: 0.0,
             eddy_jitter: 0.0,
             eddy_alpha,
-            eddy_scale,
+            eddy_drive_gain: eddy_scale * Self::noise_makeup(eddy_alpha, 2),
             fwd_loss_state: 0.0,
             bwd_loss_state: 0.0,
             base_loss_lp_hz: loss_lp_hz,
@@ -239,6 +275,18 @@ impl WaveguidePipe {
         let sr = sample_rate.max(8_000.0);
         let omega = 2.0 * std::f32::consts::PI * cutoff_hz.clamp(15.0, sr * 0.45) / sr;
         (1.0 - (-omega).exp()).clamp(0.0005, 1.0)
+    }
+
+    /// Gain restoring white noise to its input RMS after `poles` cascaded one-pole low-passes.
+    pub fn noise_makeup(alpha: f32, poles: u32) -> f32 {
+        let a = alpha as f64;
+        let r2 = (1.0 - a) * (1.0 - a);
+        let power = if poles == 1 {
+            a * a / (1.0 - r2)
+        } else {
+            a.powi(4) * (1.0 + r2) / (1.0 - r2).powi(3)
+        };
+        (1.0 / power.sqrt()) as f32
     }
 
     #[inline]
@@ -298,15 +346,45 @@ impl WaveguidePipe {
         ((c3 * t + c2) * t + c1) * t + c0
     }
 
+    /// Zero-phase triangular average around `delay`: the local pressure without the
+    /// sample-to-sample turbulence noise, which must not modulate the wave speed.
+    #[inline]
+    fn read_smoothed(buf: &[f32], write_idx: usize, delay: f32) -> f32 {
+        const TRI: [f32; 5] = [1.0 / 9.0, 2.0 / 9.0, 3.0 / 9.0, 2.0 / 9.0, 1.0 / 9.0];
+        let d = if delay.is_finite() {
+            delay.clamp(3.0, (MAX_DELAY_SAMPLES - 6) as f32)
+        } else {
+            3.0
+        };
+        let int_delay = d.floor() as usize;
+        let t = d - int_delay as f32;
+        let mut acc = 0.0f32;
+        for (i, &w) in TRI.iter().enumerate() {
+            let idx = write_idx.wrapping_sub(int_delay.wrapping_sub(2).wrapping_add(i));
+            let near = buf[idx & DELAY_MASK];
+            let far = buf[idx.wrapping_sub(1) & DELAY_MASK];
+            acc += w * (near + t * (far - near));
+        }
+        acc
+    }
+
     #[inline]
     pub fn read_fwd(&self) -> f32 {
+        let delay = self.fwd_delay_samples + self.eddy_jitter;
+        // Burgers' steepening: high-pressure parts of a wave travel faster, so the arrival time
+        // of each sample shifts with ITS OWN pressure, in proportion to the distance travelled.
         let shock_delta = if self.steepen_gain > 0.0 {
-            (self.steepen_env * self.steepen_gain).clamp(-2.2, 2.2)
+            let p = Self::read_smoothed(&self.fwd_buf, self.write_idx, delay).clamp(-2.5, 2.5);
+            let shift = p
+                * self.shock_scale
+                * self.steepen_gain
+                * self.fwd_delay_samples
+                * self.steepen_per_delay;
+            shift.clamp(-self.max_steepen_shift, self.max_steepen_shift)
         } else {
             0.0
         };
-        let mod_delay = (self.fwd_delay_samples - shock_delta + self.eddy_jitter)
-            .clamp(2.0, (MAX_DELAY_SAMPLES - 4) as f32);
+        let mod_delay = (delay - shock_delta).clamp(2.0, (MAX_DELAY_SAMPLES - 4) as f32);
         Self::read_fractional(&self.fwd_buf, self.write_idx, mod_delay)
     }
 
@@ -330,9 +408,10 @@ impl WaveguidePipe {
         self.bwd_delay_samples += (self.target_bwd_delay - self.bwd_delay_samples) * smooth_coeff;
         self.area += (self.target_area - self.area) * smooth_coeff;
 
-        if self.eddy_scale > 0.0 && flow_norm > 0.20 {
+        if self.eddy_drive_gain > 0.0 && flow_norm > 0.20 {
             let eddy_drive = ((flow_norm - 0.20) * 1.0).clamp(0.0, 1.0);
-            let target_eddy = rng.next_f32_signed() * self.eddy_scale * eddy_drive * eddy_drive;
+            let target_eddy =
+                rng.next_f32_signed() * self.eddy_drive_gain * eddy_drive * eddy_drive;
             self.eddy_stage1 += (target_eddy - self.eddy_stage1) * self.eddy_alpha;
             self.eddy_jitter += (self.eddy_stage1 - self.eddy_jitter) * self.eddy_alpha;
         } else {
@@ -340,11 +419,8 @@ impl WaveguidePipe {
             self.eddy_jitter *= 0.99;
         }
 
-        let p_clamped = fwd_in.clamp(-2.5, 2.5);
-        // Load-scaled Burgers' shock-front tracker: round & warm at idle, razor-sharp
-        // supercritical upper-harmonic bite at high-flow WOT!
-        let shock_scale = 0.72 + 0.68 * flow_norm.clamp(0.0, 1.25);
-        self.steepen_env += (p_clamped * shock_scale - self.steepen_env) * 0.24;
+        // Load-scaled Burgers' steepening: round & warm at idle, sharper fronts at high-flow WOT
+        self.shock_scale = 0.72 + 0.68 * flow_norm.clamp(0.0, 1.25);
 
         self.fwd_loss_state += self.loss_alpha * (fwd_in - self.fwd_loss_state);
         self.bwd_loss_state += self.loss_alpha * (bwd_in - self.bwd_loss_state);
@@ -361,7 +437,6 @@ impl WaveguidePipe {
         self.bwd_buf.fill(0.0);
         self.fwd_loss_state = 0.0;
         self.bwd_loss_state = 0.0;
-        self.steepen_env = 0.0;
         self.eddy_stage1 = 0.0;
         self.eddy_jitter = 0.0;
     }
@@ -614,5 +689,31 @@ impl TailpipeJetNoise {
         self.lp2 = 0.0;
         self.hp_state = 0.0;
         self.hp_prev_in = 0.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eddy_delay_jitter_reaches_its_configured_depth() {
+        for fs in [96_000.0f32, 132_300.0] {
+            let scale = 0.30;
+            let mut p = WaveguidePipe::new(0.5, 50.0, fs, 525.0, 0.98, 16_000.0, 0.0, scale);
+            let mut rng = FastRng::new(3);
+            let (mut sum_sq, n) = (0.0f64, 400_000);
+            for _ in 0..n {
+                p.push_and_advance(0.0, 0.0, 0.0, 1.2, &mut rng);
+                sum_sq += (p.eddy_jitter as f64).powi(2);
+            }
+            let rms = (sum_sq / n as f64).sqrt() as f32;
+            // Uniform [-1, 1] noise has RMS 1/sqrt(3)
+            let want = scale / 3.0f32.sqrt();
+            assert!(
+                (rms / want - 1.0).abs() < 0.3,
+                "rms {rms}, want {want} at {fs} Hz"
+            );
+        }
     }
 }
